@@ -1,0 +1,49 @@
+From 1072a45be5b6e97f69190179d1638c275abefd55 Mon Sep 17 00:00:00 2001
+From: Andrew Pullin <pullin@berkeley.edu>
+Date: Mon, 12 Jan 2026 20:54:39 -0800
+Subject: [PATCH] DOOM: texture fix
+
+---
+ labs/13-doom/code/Makefile   | 2 ++
+ labs/13-doom/code/PureDOOM.h | 5 ++++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/labs/13-doom/code/Makefile b/labs/13-doom/code/Makefile
+index e797d58..13e55ed 100644
+--- a/labs/13-doom/code/Makefile
++++ b/labs/13-doom/code/Makefile
+@@ -21,6 +21,8 @@ RUN=1
+ LIBS += $(LIBM)
+ CFLAGS += $(LIBM_INC)
+ 
++CFLAGS += -fno-strict-aliasing -fwrapv -fsigned-char -ffast-math
++
+ # turn off errors
+ CFLAGS += -Wno-unknown-pragmas 
+ CFLSGS += -Wno-maybe-uninitialized
+diff --git a/labs/13-doom/code/PureDOOM.h b/labs/13-doom/code/PureDOOM.h
+index 89b17e3..5722986 100644
+--- a/labs/13-doom/code/PureDOOM.h
++++ b/labs/13-doom/code/PureDOOM.h
+@@ -37102,7 +37102,7 @@ typedef struct
+ typedef struct
+ {
+     char name[8];
+-    doom_boolean masked;
++    int32_t masked; // changes from doom_boolean here, as it is not guaranteed to be 4B
+     short width;
+     short height;
+     //void **columndirectory; // OBSOLETE
+@@ -37111,6 +37111,9 @@ typedef struct
+     mappatch_t patches[1];
+ } maptexture_t;
+ 
++_Static_assert(sizeof(((maptexture_t*)0)->masked) == 4, "`masked` field of maptexture_t must be 4 bytes");
++_Static_assert(__builtin_offsetof(maptexture_t, width) == 12, "maptexture_t width offset wrong");
++
+ 
+ // A single patch from a texture definition,
+ // basically a rectangular area within
+-- 
+2.44.0
+

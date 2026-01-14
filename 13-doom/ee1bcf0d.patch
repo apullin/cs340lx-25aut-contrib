@@ -1,0 +1,3478 @@
+From ee1bcf0d5362a5512dc8dc0b63451da282950bf3 Mon Sep 17 00:00:00 2001
+From: Andrew Pullin <pullin@berkeley.edu>
+Date: Mon, 12 Jan 2026 21:01:20 -0800
+Subject: [PATCH] DOOM: followup fixes
+
+---
+ labs/13-doom/code/Makefile   |   23 +-
+ labs/13-doom/code/PureDOOM.h | 1030 ++++++++++++++++++----------------
+ 2 files changed, 563 insertions(+), 490 deletions(-)
+
+diff --git a/labs/13-doom/code/Makefile b/labs/13-doom/code/Makefile
+index 13e55ed..776777c 100644
+--- a/labs/13-doom/code/Makefile
++++ b/labs/13-doom/code/Makefile
+@@ -6,13 +6,22 @@ CFLAGS_EXTRA  = -Iexternal-code
+ PROGS := doom.c
+ 
+ COMMON_SRC += external-code/mbox.c external-code/fat32.c external-code/mbr.c
+-COMMON_SRC += external-code/pi-sd.c external-code/mbr-helpers.c external-code/fat32-helpers.c 
++COMMON_SRC += external-code/pi-sd.c external-code/mbr-helpers.c external-code/fat32-helpers.c
+ COMMON_SRC += external-code/fat32-lfn-helpers.c external-code/unicode-utf8.c external-code/emmc.c
+ 
++COMMON_SRC += mbox.c mbox_props.c mmu.c rng.c fb.c gpio.c joystick.c tick.c interrupt-asm.S irq.c
++
+ 
+ # define this if you need to give the device for your pi
+-TTYUSB = 
+-BOOTLOADER = my-install
++TTYUSB =
++BOOTLOADER = bootput.py --desired-baud 2000000
++
++# Default optimization level; override with `make OPT_LEVEL=-Og` etc.
++OPT_LEVEL = -O2 # Note: this opt level surfaces a major error w.r.t. short enums!
++# OPT_LEVEL = -Og
++# OPT_LEVEL = -Os
++# OPT_LEVEL = -O3
++# OPT_LEVEL = -Ofast
+ 
+ # uncomment if you want it to automatically run.
+ RUN=1
+@@ -22,9 +31,11 @@ LIBS += $(LIBM)
+ CFLAGS += $(LIBM_INC)
+ 
+ CFLAGS += -fno-strict-aliasing -fwrapv -fsigned-char -ffast-math
++# As far as I can tell: prebuilt libpi/libgcc ABI use "small" enums.
++CFLAGS += -fshort-enums
+ 
+ # turn off errors
+-CFLAGS += -Wno-unknown-pragmas 
++CFLAGS += -Wno-unknown-pragmas
+ CFLSGS += -Wno-maybe-uninitialized
+ CFLAGS += -Wno-pointer-to-int-cast
+ CFLAGS += -Wno-unused-but-set-variable
+@@ -35,10 +46,6 @@ CFLAGS += -Wno-parentheses
+ CFLAGS += -Wno-incompatible-pointer-types
+ CFLAGS += -Wno-enum-compare
+ 
+-
+-
+-
+-
+ # Software floating point
+ # LIBS += $(CS340LX_2025_PATH)/lib/libgcc.a
+ # LIB_POST += $(CS340LX_2025_PATH)/lib/libgcc.a
+diff --git a/labs/13-doom/code/PureDOOM.h b/labs/13-doom/code/PureDOOM.h
+index 5722986..775f3b2 100644
+--- a/labs/13-doom/code/PureDOOM.h
++++ b/labs/13-doom/code/PureDOOM.h
+@@ -197,7 +197,7 @@ const unsigned char* doom_get_framebuffer(int channels);
+ // It is always 2048 bytes in size
+ short* doom_get_sound_buffer();
+ 
+-// Call this 140 times per second. Or about every 7ms. 
++// Call this 140 times per second. Or about every 7ms.
+ // Returns midi message. Keep calling it until it returns 0.
+ unsigned long doom_tick_midi();
+ 
+@@ -722,7 +722,7 @@ void doom_mouse_move(int delta_x, int delta_y);
+ "BLAZE THROUGH THIS ONE!\n"
+ 
+ 
+-// after map 06        
++// after map 06
+ #define P1TEXT  \
+ "You gloat over the steaming carcass of the\n"\
+ "Guardian.  With its death, you've wrested\n"\
+@@ -1073,7 +1073,7 @@ typedef enum
+ 
+ // The current state of the game: whether we are
+ // playing, gazing at the intermission screen,
+-// the game final animation, or a demo. 
++// the game final animation, or a demo.
+ typedef enum
+ {
+     GS_LEVEL,
+@@ -1149,7 +1149,7 @@ typedef enum
+     am_cell,    // Plasma rifle, BFG.
+     am_misl,    // Missile launcher.
+     NUMAMMO,
+-    am_noammo   // Unlimited for chainsaw / fist.        
++    am_noammo   // Unlimited for chainsaw / fist.
+ } ammotype_t;
+ 
+ 
+@@ -1252,18 +1252,34 @@ extern weaponinfo_t weaponinfo[NUMWEAPONS];
+ 
+ // Fixed to use builtin bool type with C++.
+ #ifdef __cplusplus
+-typedef bool doom_boolean;
++// DOOM code assumes booleans are 32-bit in several places (e.g., status bar
++// widgets cast pointers to `int*`). Keep this type 4 bytes even if the build
++// uses "short enums".
++typedef int doom_boolean;
+ #else
+ #if !defined(false) && !defined(true)
++#ifndef INT32_MAX
++#define INT32_MAX 2147483647
++#endif
+ typedef enum
+ {
+-    false, true
++    false = 0,
++    true = 1,
++    __doom_boolean_force_32 = INT32_MAX
+ } doom_boolean;
+ #else
+ typedef int doom_boolean;
+ #endif
+ #endif
+ 
++#if defined(__cplusplus)
++static_assert(sizeof(doom_boolean) == 4, "doom_boolean must be 4 bytes");
++#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
++_Static_assert(sizeof(doom_boolean) == 4, "doom_boolean must be 4 bytes");
++#else
++typedef char doom_boolean_must_be_4_bytes[(sizeof(doom_boolean) == 4) ? 1 : -1];
++#endif
++
+ 
+ typedef unsigned char byte;
+ 
+@@ -1272,13 +1288,13 @@ typedef unsigned char byte;
+ #define DOOM_MAXSHORT   ((short)0x7fff)
+ 
+ // Max pos 32-bit int.
+-#define DOOM_MAXINT     ((int)0x7fffffff)        
++#define DOOM_MAXINT     ((int)0x7fffffff)
+ #define DOOM_MAXLONG    ((long)0x7fffffff)
+ #define DOOM_MINCHAR    ((char)0x80)
+ #define DOOM_MINSHORT   ((short)0x8000)
+ 
+ // Max negative 32-bit integer.
+-#define DOOM_MININT     ((int)0x80000000)        
++#define DOOM_MININT     ((int)0x80000000)
+ #define DOOM_MINLONG    ((long)0x80000000)
+ 
+ 
+@@ -1358,7 +1374,7 @@ typedef enum
+     BTS_SAVEGAME = 2,
+ 
+     // Savegame slot numbers
+-    //  occupy the second byte of buttons.    
++    //  occupy the second byte of buttons.
+     BTS_SAVEMASK = (4 + 8 + 16),
+     BTS_SAVESHIFT = 2,
+ } buttoncode_t;
+@@ -1481,12 +1497,12 @@ typedef struct
+ // plus a checksum for internal state consistency.
+ typedef struct
+ {
+-    char forwardmove;   // *2048 for move
+-    char sidemove;      // *2048 for move
+-    short angleturn;    // <<16 for angle delta
+-    short consistancy;  // checks for net game
++    int8_t forwardmove;   // *2048 for move
++    int8_t sidemove;      // *2048 for move
++    int16_t angleturn;    // <<16 for angle delta
++    int16_t consistancy;  // checks for net game
+     byte chatchar;
+-    byte buttons;
++    uint8_t buttons;
+ } ticcmd_t;
+ 
+ 
+@@ -1523,7 +1539,7 @@ enum
+     ML_SSECTORS,    // SubSectors, list of LineSegs
+     ML_NODES,       // BSP nodes
+     ML_SECTORS,     // Sectors, from editing
+-    ML_REJECT,      // LUT, sector-sector visibility        
++    ML_REJECT,      // LUT, sector-sector visibility
+     ML_BLOCKMAP     // LUT, motion clipping, walls/grid element
+ };
+ 
+@@ -1591,7 +1607,7 @@ typedef struct
+ #define ML_DONTPEGTOP 8
+ 
+ // lower texture unpegged
+-#define ML_DONTPEGBOTTOM 16        
++#define ML_DONTPEGBOTTOM 16
+ 
+ // In AutoMap: don't map as two sided: IT'S A SECRET!
+ #define ML_SECRET 32
+@@ -1841,7 +1857,7 @@ void G_ScreenShot(void);
+ #define HU_FONTEND '_'      // the last font characters
+ 
+ // Calculate # of glyphs in font.
+-#define HU_FONTSIZE (HU_FONTEND - HU_FONTSTART + 1)        
++#define HU_FONTSIZE (HU_FONTEND - HU_FONTSTART + 1)
+ 
+ #define HU_BROADCAST 5
+ 
+@@ -3395,7 +3411,7 @@ void M_AddToBox(fixed_t* box, fixed_t x, fixed_t y);
+ //
+ // MENUS
+ //
+- 
++
+ // Called by main loop,
+ // saves config file and calls I_Quit when user exits.
+ // Even when the menu is not displayed,
+@@ -3957,7 +3973,7 @@ doom_boolean ST_Responder(event_t* ev);
+ #define FINEMASK (FINEANGLES-1)
+ 
+ // 0x100000000 to 0x2000
+-#define ANGLETOFINESHIFT 19                
++#define ANGLETOFINESHIFT 19
+ 
+ // Effective size is 10240.
+ extern fixed_t finesine[5 * FINEANGLES / 4];
+@@ -4065,7 +4081,7 @@ int SlopeDiv(unsigned num, unsigned den);
+ // things, but nothing can run into a missile).
+ // Each block in the grid is 128*128 units, and knows about
+ // every line_t that it contains a piece of, and every
+-// interactable mobj_t that has its origin contained.  
++// interactable mobj_t that has its origin contained.
+ //
+ // A valid mobj_t is a mobj_t that has the proper subsector_t
+ // filled in for its xy coordinates and is linked into the
+@@ -4649,7 +4665,7 @@ extern int startmap;
+ 
+ extern doom_boolean autostart;
+ 
+-// Selected by user. 
++// Selected by user.
+ extern skill_t gameskill;
+ extern int gameepisode;
+ extern int gamemap;
+@@ -5050,7 +5066,7 @@ typedef struct
+     fixed_t rowoffset;
+ 
+     // Texture indices.
+-    // We do not maintain names here. 
++    // We do not maintain names here.
+     short toptexture;
+     short bottomtexture;
+     short midtexture;
+@@ -5228,12 +5244,12 @@ typedef struct drawseg_s
+ // of patches.
+ typedef struct
+ {
+-    short width;                // bounding box size 
++    short width;                // bounding box size
+     short height;
+-    short leftoffset;        // pixels to the left of origin 
+-    short topoffset;        // pixels below the origin 
++    short leftoffset;        // pixels to the left of origin
++    short topoffset;        // pixels below the origin
+     int columnofs[8];        // only [width] used
+-    // the [0] is &columnofs[width] 
++    // the [0] is &columnofs[width]
+ } patch_t;
+ 
+ 
+@@ -5276,7 +5292,7 @@ typedef struct vissprite_s
+ } vissprite_t;
+ 
+ 
+-//        
++//
+ // Sprites are patches with a special naming convention
+ //  so they can be recognized by R_InitSprites.
+ // The base name is NNNNFx or NNNNFxFx, with
+@@ -5319,7 +5335,7 @@ typedef struct
+ 
+ //
+ // Now what is a visplane, anyway?
+-// 
++//
+ typedef struct
+ {
+     fixed_t height;
+@@ -5656,8 +5672,8 @@ typedef struct
+ // 4 players, 4 buttons each at once, max.
+ #define MAXBUTTONS 16
+ 
+-// 1 second, in ticks. 
+-#define BUTTONTIME 35             
++// 1 second, in ticks.
++#define BUTTONTIME 35
+ 
+ 
+ extern button_t buttonlist[MAXBUTTONS];
+@@ -6802,9 +6818,9 @@ void V_DrawPatch(int x,
+                  int scrn,
+                  patch_t* patch);
+ 
+-void V_DrawPatchDirect(int x, 
+-                       int y, 
+-                       int scrn, 
++void V_DrawPatchDirect(int x,
++                       int y,
++                       int scrn,
+                        patch_t* patch);
+ 
+ void V_DrawPatchRectDirect(int x, int y, int scrn, patch_t* patch, int src_x, int src_w);
+@@ -7057,10 +7073,10 @@ static void doom_free_impl(void* ptr)
+     free(ptr);
+ }
+ #else
+-static void* doom_malloc_impl(int size) { 
++static void* doom_malloc_impl(int size) {
+     if (size == 0)
+         return 0;
+-    return kmalloc((unsigned)size); 
++    return kmalloc((unsigned)size);
+ }
+ static void doom_free_impl(void* ptr) {}
+ #endif
+@@ -7129,13 +7145,13 @@ static void ensure_fs_initialized(void) {
+         // printk("DEBUG: Initializing file system...\n");
+         // kmalloc_init(FAT32_HEAP_MB);
+         pi_sd_init();
+-        
++
+         printk("DEBUG: Reading MBR...\n");
+         mbr_t *mbr = mbr_read();
+         mbr_partition_ent_t partition;
+         memcpy(&partition, mbr->part_tab1, sizeof(mbr_partition_ent_t));
+         assert(mbr_part_is_fat32(partition.part_type));
+-        
++
+         printk("DEBUG: Creating FAT32 filesystem...\n");
+         g_fs = fat32_mk(&partition);
+         printk("DEBUG: Getting root directory...\n");
+@@ -7160,10 +7176,10 @@ void* doom_open_impl(char* filename, char* mode) {
+     //         printk("\tF: %s (cluster %d; %d bytes)\n", files.dirents[i].name, files.dirents[i].cluster_id, files.dirents[i].nbytes);
+     //     }
+     // }
+-    
++
+     doom_file_handle_t* handle = kmalloc(sizeof(doom_file_handle_t));
+     if (!handle) return NULL;
+-    
++
+     // Initialize handle
+     doom_strncpy(handle->filename, filename, sizeof(handle->filename) - 1);
+     handle->filename[sizeof(handle->filename) - 1] = '\0';
+@@ -7171,7 +7187,7 @@ void* doom_open_impl(char* filename, char* mode) {
+     handle->is_open = 1;
+     handle->eof_flag = 0;
+     handle->is_write_mode = (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL);
+-    
++
+     if (handle->is_write_mode) {
+         // For write mode, create empty file
+         handle->file.data = kmalloc(1024); // Start with 1KB buffer
+@@ -7184,11 +7200,11 @@ void* doom_open_impl(char* filename, char* mode) {
+         // For read mode, try to read existing file
+         pi_directory_t files = fat32_readdir(&g_fs, &g_root);
+         int found = 0;
+-        
++
+         for (int i = 0; i < files.ndirents; i++) {
+-            if (!files.dirents[i].is_dir_p && 
++            if (!files.dirents[i].is_dir_p &&
+                 strcmp(files.dirents[i].name, filename) == 0) {
+-                
++
+                 // File exists, read it
+                 pi_file_t* file_data = fat32_read(&g_fs, &g_root, filename);
+                 if (file_data) {
+@@ -7198,135 +7214,135 @@ void* doom_open_impl(char* filename, char* mode) {
+                 }
+             }
+         }
+-        
++
+         if (!found) {
+             // File doesn't exist for reading
+             return NULL;
+         }
+     }
+-    
++
+     return handle;
+ }
+ 
+ void doom_close_impl(void* handle) {
+     if (!handle) return;
+-    
++
+     doom_file_handle_t* fh = (doom_file_handle_t*)handle;
+-    
++
+     // printk("-- close %s --\n", fh->filename);
+ 
+     if (fh->is_write_mode) {
+         // printk("DEBUG: Closing write file '%s' with %d bytes\n", fh->filename, fh->file.n_data);
+-        
++
+         // Delete first (in case it exists)
+         // printk("DEBUG: Deleting existing file...\n");
+         fat32_delete(&g_fs, &g_root, fh->filename);
+-        
++
+         // Create new file
+         // printk("DEBUG: Creating new file...\n");
+         pi_dirent_t *create_result = fat32_create(&g_fs, &g_root, fh->filename, 0);
+         // printk("DEBUG: Create result: %d\n", create_result);
+-        
++
+         if (create_result) {
+             // printk("DEBUG: Writing %d bytes to file...\n", fh->file.n_data);
+             int write_result = fat32_write(&g_fs, &g_root, fh->filename, &fh->file);
+             // printk("DEBUG: Write result for %s: %d\n", fh->filename, write_result);
+         } else {
+             // printk("DEBUG: Failed to create file %s\n", fh->filename);
+-            
++
+             // Try without deleting first
+             // printk("DEBUG: Trying create without delete...\n");
+             create_result = fat32_create(&g_fs, &g_root, fh->filename, 0);
+             // printk("DEBUG: Second create result: %d\n", create_result);
+-            
++
+             if (create_result) {
+                 int write_result = fat32_write(&g_fs, &g_root, fh->filename, &fh->file);
+                 // printk("DEBUG: Second write result: %d\n", write_result);
+             }
+         }
+     }
+-    
++
+     fh->is_open = 0;
+ }
+ 
+ int doom_read_impl(void* handle, void *buf, int count) {
+     if (!handle || !buf || count <= 0) return -1;
+-    
++
+     doom_file_handle_t* fh = (doom_file_handle_t*)handle;
+ 
+     // printk("-- read %s --\n", fh->filename);
+ 
+     if (!fh->is_open || fh->is_write_mode) return -1;
+-    
++
+     // Check if at end of file
+     if (fh->position >= fh->file.n_data) {
+         fh->eof_flag = 1;
+         return 0;
+     }
+-    
++
+     // Calculate how much we can actually read
+     int available = fh->file.n_data - fh->position;
+     int to_read = (count < available) ? count : available;
+-    
++
+     // Copy data
+     memcpy(buf, (char*)fh->file.data + fh->position, to_read);
+     fh->position += to_read;
+-    
++
+     // Set EOF flag if we've reached the end
+     if (fh->position >= fh->file.n_data) {
+         fh->eof_flag = 1;
+     }
+-    
++
+     return to_read;
+ }
+ 
+ int doom_write_impl(void* handle, void *buf, int count) {
+     if (!handle || !buf || count <= 0) return -1;
+-    
++
+     doom_file_handle_t* fh = (doom_file_handle_t*)handle;
+-    
++
+     // printk("-- write %s --\n", fh->filename);
+-    
++
+     if (!fh->is_open || !fh->is_write_mode) return -1;
+-    
++
+     // Check if we need to expand the buffer
+     if (fh->position + count > fh->file.n_alloc) {
+         int new_size = fh->position + count + 1024; // Add some extra space
+         void* new_data = kmalloc(new_size);
+         if (!new_data) return -1;
+-        
++
+         // Copy existing data
+         if (fh->file.data && fh->file.n_data > 0) {
+             memcpy(new_data, fh->file.data, fh->file.n_data);
+         }
+-        
++
+         fh->file.data = new_data;
+         fh->file.n_alloc = new_size;
+     }
+-    
++
+     // Write the data
+     memcpy((char*)fh->file.data + fh->position, buf, count);
+     fh->position += count;
+-    
++
+     // Update file size if we extended it
+     if (fh->position > fh->file.n_data) {
+         fh->file.n_data = fh->position;
+     }
+-    
++
+     return count;
+ }
+ 
+ int doom_seek_impl(void* handle, int offset, doom_seek_t origin) {
+     if (!handle) return -1;
+-    
++
+     doom_file_handle_t* fh = (doom_file_handle_t*)handle;
+-    
++
+     // printk("-- seek %s --\n", fh->filename);
+-    
++
+     if (!fh->is_open) return -1;
+-    
++
+     int new_pos;
+-    
++
+     switch (origin) {
+         case DOOM_SEEK_SET:
+             new_pos = offset;
+@@ -7340,42 +7356,42 @@ int doom_seek_impl(void* handle, int offset, doom_seek_t origin) {
+         default:
+             return -1;
+     }
+-    
++
+     // Don't allow seeking before start of file
+     if (new_pos < 0) return -1;
+-    
++
+     // For read mode, don't allow seeking past end
+     if (!fh->is_write_mode && new_pos > fh->file.n_data) {
+         return -1;
+     }
+-    
++
+     fh->position = new_pos;
+     fh->eof_flag = 0; // Clear EOF flag when seeking
+-    
++
+     return 0;
+ }
+ 
+ int doom_tell_impl(void* handle) {
+     if (!handle) return -1;
+-    
++
+     doom_file_handle_t* fh = (doom_file_handle_t*)handle;
+-    
++
+     // printk("-- tell %s --\n", fh->filename);
+ 
+     if (!fh->is_open) return -1;
+-    
++
+     return fh->position;
+ }
+ 
+ int doom_eof_impl(void* handle) {
+     if (!handle) return 1;
+-    
++
+     doom_file_handle_t* fh = (doom_file_handle_t*)handle;
+-    
++
+     // printk("-- eof %s --\n", fh->filename);
+-    
++
+     if (!fh->is_open) return 1;
+-    
++
+     return fh->eof_flag || (fh->position >= fh->file.n_data);
+ }
+ #endif
+@@ -7420,24 +7436,28 @@ enum {
+ 
+ uint32_t get_time_us(void) {
+     uint32_t hi1, lo, hi2;
+-    
++
+     do {
+         hi1 = get32((volatile uint32_t *)clock_hi);
+         lo = get32((volatile uint32_t *)clock_lo);
+         hi2 = get32((volatile uint32_t *)clock_hi);
+         // printk("hi1: %x, hi2: %x, lo: %x\n", hi1, hi2, lo);
+     } while (hi1 != hi2);
+-    
++
+     return lo;
+ }
+ // #include <stdint.h>
+ #define uint64_t unsigned long long
+ 
+ uint64_t get_time_64_us(void) {
+-    uint32_t hi = get32((volatile uint32_t *)clock_hi);
+-    uint32_t lo = get32((volatile uint32_t *)clock_lo);
++    uint32_t hi1, lo, hi2;
++    do {
++        hi1 = get32((volatile uint32_t*)clock_hi);
++        lo  = get32((volatile uint32_t*)clock_lo);
++        hi2 = get32((volatile uint32_t*)clock_hi);
++    } while (hi1 != hi2);
+ 
+-    return ((uint64_t)hi) << 32 | ((uint64_t)lo);
++    return ((uint64_t)hi1 << 32) | lo;
+ }
+ 
+ void doom_gettime_impl(int* sec, int* usec) {
+@@ -7488,7 +7508,15 @@ void doom_exit_impl(int code)
+     exit(code);
+ }
+ #else
+-void doom_exit_impl(int code) {}
++#include "rpi.h"
++void doom_exit_impl(int code) {
++    /*
++     * On bare metal we usually don't want "exit" to hard-stop the machine.
++     * Many internal sanity checks call I_Error() which calls doom_exit(-1).
++     * Returning here lets the engine attempt to continue running.
++     */
++    printk("doom_exit(%d)\n", code);
++}
+ #endif
+ 
+ 
+@@ -7499,7 +7527,7 @@ char* doom_getenv_impl(const char* var)
+     return getenv(var);
+ }
+ #else
+-char* doom_getenv_impl(const char* var) { 
++char* doom_getenv_impl(const char* var) {
+     return "";
+     // if (doom_strcmp(var, "HOME") == 0) {
+         // return "/";
+@@ -7880,7 +7908,7 @@ void doom_init(int argc, char** argv, int flags)
+     doom_eof = doom_eof_impl;
+     doom_gettime = doom_gettime_impl;
+     doom_exit = doom_exit_impl;
+-    doom_getenv = doom_getenv_impl; 
++    doom_getenv = doom_getenv_impl;
+ 
+     screen_buffer = doom_malloc(SCREENWIDTH * SCREENHEIGHT);
+     final_screen_buffer = doom_malloc(SCREENWIDTH * SCREENHEIGHT * 4);
+@@ -7930,12 +7958,12 @@ const unsigned char* doom_get_framebuffer(int channels)
+     doom_memcpy(screen_buffer, screens[0], SCREENWIDTH * SCREENHEIGHT);
+ 
+     extern doom_boolean menuactive;
+-    extern gamestate_t gamestate; 
++    extern gamestate_t gamestate;
+     extern doom_boolean automapactive;
+     extern int crosshair;
+ 
+     // Draw crosshair
+-    if (crosshair && 
++    if (crosshair &&
+         !menuactive &&
+         gamestate == GS_LEVEL &&
+         !automapactive)
+@@ -8522,7 +8550,7 @@ void AM_initVariables(void)
+ 
+ 
+ //
+-// 
++//
+ //
+ void AM_loadPics(void)
+ {
+@@ -10520,7 +10548,7 @@ void D_DoomMain(void)
+                     "version. Register!");
+ 
+         // Check for fake IWAD with right name,
+-        // but w/o all the lumps of the registered version. 
++        // but w/o all the lumps of the registered version.
+         if (gamemode == registered)
+             for (i = 0; i < 23; i++)
+                 if (W_CheckNumForName(name[i]) < 0)
+@@ -10740,7 +10768,7 @@ int NetbufferSize(void)
+ 
+ 
+ //
+-// Checksum 
++// Checksum
+ //
+ unsigned NetbufferChecksum(void)
+ {
+@@ -11006,7 +11034,7 @@ void GetPackets(void)
+         else
+             resendcount[netnode]--;
+ 
+-        // check for out of order / duplicated packet                
++        // check for out of order / duplicated packet
+         if (realend == nettics[netnode])
+             continue;
+ 
+@@ -11359,7 +11387,7 @@ void TryRunTics(void)
+     int                counts;
+     int                numplaying;
+ 
+-    // get real tics                
++    // get real tics
+     entertic = I_GetTime() / ticdup;
+     realtics = entertic - oldentertics;
+     oldentertics = entertic;
+@@ -12463,27 +12491,27 @@ int gameepisode;
+ int gamemap;
+ 
+ doom_boolean paused;
+-doom_boolean sendpause; // send a pause event next tic 
+-doom_boolean sendsave; // send a save event next tic 
+-doom_boolean usergame; // ok to save / end game 
++doom_boolean sendpause; // send a pause event next tic
++doom_boolean sendsave; // send a save event next tic
++doom_boolean usergame; // ok to save / end game
+ 
+-doom_boolean timingdemo; // if true, exit with report on completion 
+-doom_boolean nodrawers; // for comparative timing purposes 
+-doom_boolean noblit; // for comparative timing purposes 
+-int starttime; // for comparative timing purposes           
++doom_boolean timingdemo; // if true, exit with report on completion
++doom_boolean nodrawers; // for comparative timing purposes
++doom_boolean noblit; // for comparative timing purposes
++int starttime; // for comparative timing purposes
+ 
+ doom_boolean viewactive;
+ 
+-doom_boolean deathmatch; // only if started as net death 
+-doom_boolean netgame; // only true if packets are broadcast 
++doom_boolean deathmatch; // only if started as net death
++doom_boolean netgame; // only true if packets are broadcast
+ doom_boolean playeringame[MAXPLAYERS];
+ player_t players[MAXPLAYERS];
+ 
+-int consoleplayer; // player taking events and displaying 
+-int displayplayer; // view being displayed 
++int consoleplayer; // player taking events and displaying
++int displayplayer; // view being displayed
+ int gametic;
+-int levelstarttic; // gametic at level start 
+-int totalkills, totalitems, totalsecret; // for intermission 
++int levelstarttic; // gametic at level start
++int totalkills, totalitems, totalsecret; // for intermission
+ 
+ char demoname[32];
+ doom_boolean demorecording;
+@@ -12492,19 +12520,19 @@ doom_boolean netdemo;
+ byte* demobuffer;
+ byte* demo_p;
+ byte* demoend;
+-doom_boolean singledemo; // quit after playing a demo from cmdline 
++doom_boolean singledemo; // quit after playing a demo from cmdline
+ 
+-doom_boolean precache = true; // if true, load all graphics at start 
++doom_boolean precache = true; // if true, load all graphics at start
+ 
+-wbstartstruct_t wminfo; // parms for world map / intermission 
++wbstartstruct_t wminfo; // parms for world map / intermission
+ 
+ short consistancy[MAXPLAYERS][BACKUPTICS];
+ 
+ byte* savebuffer;
+ 
+-// 
+-// controls (have defaults) 
+-// 
++//
++// controls (have defaults)
++//
+ int key_right;
+ int key_left;
+ 
+@@ -12529,15 +12557,15 @@ int joybspeed;
+ 
+ fixed_t forwardmove[2] = { 0x19, 0x32 };
+ fixed_t sidemove[2] = { 0x18, 0x28 };
+-fixed_t angleturn[3] = { 640, 1280, 320 }; // + slow turn 
++fixed_t angleturn[3] = { 640, 1280, 320 }; // + slow turn
+ 
+ doom_boolean gamekeydown[NUMKEYS];
+-int turnheld; // for accelerative turning 
++int turnheld; // for accelerative turning
+ 
+ doom_boolean mousearray[4];
+ doom_boolean* mousebuttons = &mousearray[1]; // allow [-1]
+ 
+-// mouse values are used once 
++// mouse values are used once
+ int mousex;
+ int mousey;
+ 
+@@ -12548,11 +12576,11 @@ int dclicktime2;
+ int dclickstate2;
+ int dclicks2;
+ 
+-// joystick values are repeated 
++// joystick values are repeated
+ int joyxmove;
+ int joyymove;
+ doom_boolean joyarray[5];
+-doom_boolean* joybuttons = &joyarray[1]; // allow [-1] 
++doom_boolean* joybuttons = &joyarray[1]; // allow [-1]
+ 
+ int savegameslot;
+ char savedescription[32];
+@@ -12614,9 +12642,9 @@ int G_CmdChecksum(ticcmd_t* cmd)
+ //
+ // G_BuildTiccmd
+ // Builds a ticcmd from all of the available inputs
+-// or reads it from the demo buffer. 
+-// If recording a demo, write it out 
+-// 
++// or reads it from the demo buffer.
++// If recording a demo, write it out
++//
+ void G_BuildTiccmd(ticcmd_t* cmd)
+ {
+     int             i;
+@@ -12656,7 +12684,7 @@ void G_BuildTiccmd(ticcmd_t* cmd)
+         turnheld = 0;
+ 
+     if (turnheld < SLOWTURNTICS)
+-        tspeed = 2;             // slow turn 
++        tspeed = 2;             // slow turn
+     else
+         tspeed = speed;
+ 
+@@ -12716,11 +12744,11 @@ void G_BuildTiccmd(ticcmd_t* cmd)
+     if (gamekeydown[key_use] || joybuttons[joybuse])
+     {
+         cmd->buttons |= BT_USE;
+-        // clear double clicks if hit use button 
++        // clear double clicks if hit use button
+         dclicks = 0;
+     }
+ 
+-    // chainsaw overrides 
++    // chainsaw overrides
+     for (i = 0; i < NUMWEAPONS - 1; i++)
+         if (gamekeydown['1' + i])
+         {
+@@ -12821,7 +12849,7 @@ void G_BuildTiccmd(ticcmd_t* cmd)
+ 
+ 
+ //
+-// G_DoLoadLevel 
++// G_DoLoadLevel
+ //
+ void G_DoLoadLevel(void)
+ {
+@@ -12851,7 +12879,7 @@ void G_DoLoadLevel(void)
+     levelstarttic = gametic;        // for time calculation
+ 
+     if (wipegamestate == GS_LEVEL)
+-        wipegamestate = -1;             // force a wipe 
++        wipegamestate = -1;             // force a wipe
+ 
+     gamestate = GS_LEVEL;
+ 
+@@ -12863,7 +12891,7 @@ void G_DoLoadLevel(void)
+     }
+ 
+     P_SetupLevel(gameepisode, gamemap, 0, gameskill);
+-    displayplayer = consoleplayer;                // view the guy you are playing    
++    displayplayer = consoleplayer;                // view the guy you are playing
+     starttime = I_GetTime();
+     gameaction = ga_nothing;
+     Z_CheckHeap();
+@@ -12879,16 +12907,16 @@ void G_DoLoadLevel(void)
+ 
+ 
+ //
+-// G_Responder  
++// G_Responder
+ // Get info needed to make ticcmd_ts for the players.
+-// 
++//
+ doom_boolean G_Responder(event_t* ev)
+ {
+     // allow spy mode changes even during the demo
+     if (gamestate == GS_LEVEL && ev->type == ev_keydown
+         && ev->data1 == KEY_F12 && (singledemo || !deathmatch))
+     {
+-        // spy mode 
++        // spy mode
+         do
+         {
+             displayplayer++;
+@@ -12915,25 +12943,25 @@ doom_boolean G_Responder(event_t* ev)
+ 
+     if (gamestate == GS_LEVEL)
+     {
+-#if 0 
++#if 0
+         if (devparm && ev->type == ev_keydown && ev->data1 == ';')
+         {
+             G_DeathMatchSpawnPlayer(0);
+             return true;
+         }
+-#endif 
++#endif
+         if (HU_Responder(ev))
+-            return true;        // chat ate the event 
++            return true;        // chat ate the event
+         if (ST_Responder(ev))
+-            return true;        // status window ate it 
++            return true;        // status window ate it
+         if (AM_Responder(ev))
+-            return true;        // automap ate it 
++            return true;        // automap ate it
+     }
+ 
+     if (gamestate == GS_FINALE)
+     {
+         if (F_Responder(ev))
+-            return true;        // finale ate the event 
++            return true;        // finale ate the event
+     }
+ 
+     switch (ev->type)
+@@ -12946,12 +12974,12 @@ doom_boolean G_Responder(event_t* ev)
+             }
+             if (ev->data1 < NUMKEYS)
+                 gamekeydown[ev->data1] = true;
+-            return true;    // eat key down events 
++            return true;    // eat key down events
+ 
+         case ev_keyup:
+             if (ev->data1 < NUMKEYS)
+                 gamekeydown[ev->data1] = false;
+-            return false;   // always let key up events filter down 
++            return false;   // always let key up events filter down
+ 
+         case ev_mouse:
+             mousebuttons[0] = ev->data1 & 1;
+@@ -12959,7 +12987,7 @@ doom_boolean G_Responder(event_t* ev)
+             mousebuttons[2] = ev->data1 & 4;
+             mousex = ev->data2 * (mouseSensitivity + 5) / 10;
+             mousey = ev->data3 * (mouseSensitivity + 5) / 10;
+-            return true;    // eat events 
++            return true;    // eat events
+ 
+         case ev_joystick:
+             joybuttons[0] = ev->data1 & 1;
+@@ -12968,7 +12996,7 @@ doom_boolean G_Responder(event_t* ev)
+             joybuttons[3] = ev->data1 & 8;
+             joyxmove = ev->data2;
+             joyymove = ev->data3;
+-            return true;    // eat events 
++            return true;    // eat events
+ 
+         default:
+             break;
+@@ -13068,7 +13096,7 @@ void G_Ticker(void)
+                 {
+                     //I_Error("Error: consistency failure (%i should be %i)",
+                     //        cmd->consistancy, consistancy[i][buf]);
+-                    
++
+                     doom_strcpy(error_buf, "Error: consistency failure (");
+                     doom_concat(error_buf, doom_itoa(cmd->consistancy, 10));
+                     doom_concat(error_buf, " should be ");
+@@ -13144,7 +13172,7 @@ void G_Ticker(void)
+ //
+ 
+ //
+-// G_InitPlayer 
++// G_InitPlayer
+ // Called at the start.
+ // Called by the game initialization functions.
+ //
+@@ -13152,10 +13180,10 @@ void G_InitPlayer(int player)
+ {
+     player_t* p;
+ 
+-    // set up the saved info         
++    // set up the saved info
+     p = &players[player];
+ 
+-    // clear everything else to defaults 
++    // clear everything else to defaults
+     G_PlayerReborn(player);
+ }
+ 
+@@ -13172,18 +13200,18 @@ void G_PlayerFinishLevel(int player)
+ 
+     doom_memset(p->powers, 0, sizeof(p->powers));
+     doom_memset(p->cards, 0, sizeof(p->cards));
+-    p->mo->flags &= ~MF_SHADOW; // cancel invisibility 
+-    p->extralight = 0; // cancel gun flashes 
+-    p->fixedcolormap = 0; // cancel ir gogles 
+-    p->damagecount = 0; // no palette changes 
++    p->mo->flags &= ~MF_SHADOW; // cancel invisibility
++    p->extralight = 0; // cancel gun flashes
++    p->fixedcolormap = 0; // cancel ir gogles
++    p->damagecount = 0; // no palette changes
+     p->bonuscount = 0;
+ }
+ 
+ 
+ //
+ // G_PlayerReborn
+-// Called after a player dies 
+-// almost everything is cleared and initialized 
++// Called after a player dies
++// almost everything is cleared and initialized
+ //
+ void G_PlayerReborn(int player)
+ {
+@@ -13207,7 +13235,7 @@ void G_PlayerReborn(int player)
+     players[player].itemcount = itemcount;
+     players[player].secretcount = secretcount;
+ 
+-    p->usedown = p->attackdown = true; // don't do anything immediately 
++    p->usedown = p->attackdown = true; // don't do anything immediately
+     p->playerstate = PST_LIVE;
+     p->health = MAXHEALTH;
+     p->readyweapon = p->pendingweapon = wp_pistol;
+@@ -13220,10 +13248,10 @@ void G_PlayerReborn(int player)
+ }
+ 
+ //
+-// G_CheckSpot  
++// G_CheckSpot
+ // Returns false if the player cannot be respawned
+-// at the given mapthing_t spot  
+-// because something is occupying it 
++// at the given mapthing_t spot
++// because something is occupying it
+ //
+ 
+ doom_boolean G_CheckSpot(int playernum, mapthing_t* mthing)
+@@ -13251,13 +13279,13 @@ doom_boolean G_CheckSpot(int playernum, mapthing_t* mthing)
+     if (!P_CheckPosition(players[playernum].mo, x, y))
+         return false;
+ 
+-    // flush an old corpse if needed 
++    // flush an old corpse if needed
+     if (bodyqueslot >= BODYQUESIZE)
+         P_RemoveMobj(bodyque[bodyqueslot % BODYQUESIZE]);
+     bodyque[bodyqueslot % BODYQUESIZE] = players[playernum].mo;
+     bodyqueslot++;
+ 
+-    // spawn a teleport fog 
++    // spawn a teleport fog
+     ss = R_PointInSubsector(x, y);
+     an = (ANG45 * (mthing->angle / 45)) >> ANGLETOFINESHIFT;
+ 
+@@ -13266,16 +13294,16 @@ doom_boolean G_CheckSpot(int playernum, mapthing_t* mthing)
+                      , MT_TFOG);
+ 
+     if (players[consoleplayer].viewz != 1)
+-        S_StartSound(mo, sfx_telept);        // don't start sound on first frame 
++        S_StartSound(mo, sfx_telept);        // don't start sound on first frame
+ 
+     return true;
+ }
+ 
+ 
+ //
+-// G_DeathMatchSpawnPlayer 
+-// Spawns a player at one of the random death match spots 
+-// called at level load and each death 
++// G_DeathMatchSpawnPlayer
++// Spawns a player at one of the random death match spots
++// called at level load and each death
+ //
+ void G_DeathMatchSpawnPlayer(int playernum)
+ {
+@@ -13286,7 +13314,7 @@ void G_DeathMatchSpawnPlayer(int playernum)
+     if (selections < 4)
+     {
+         //I_Error("Error: Only %i deathmatch spots, 4 required", selections);
+-        
++
+         doom_strcpy(error_buf, "Error: Only ");
+         doom_concat(error_buf, doom_itoa(selections, 10));
+         doom_concat(error_buf, " deathmatch spots, 4 required");
+@@ -13304,13 +13332,13 @@ void G_DeathMatchSpawnPlayer(int playernum)
+         }
+     }
+ 
+-    // no good spot, so the player will probably get stuck 
++    // no good spot, so the player will probably get stuck
+     P_SpawnPlayer(&playerstarts[playernum]);
+ }
+ 
+ //
+-// G_DoReborn 
+-// 
++// G_DoReborn
++//
+ void G_DoReborn(int playernum)
+ {
+     int i;
+@@ -13324,10 +13352,10 @@ void G_DoReborn(int playernum)
+     {
+         // respawn at the start
+ 
+-        // first dissasociate the corpse 
++        // first dissasociate the corpse
+         players[playernum].mo->player = 0;
+ 
+-        // spawn at random spot if in death match 
++        // spawn at random spot if in death match
+         if (deathmatch)
+         {
+             G_DeathMatchSpawnPlayer(playernum);
+@@ -13340,14 +13368,14 @@ void G_DoReborn(int playernum)
+             return;
+         }
+ 
+-        // try to spawn at one of the other players spots 
++        // try to spawn at one of the other players spots
+         for (i = 0; i < MAXPLAYERS; i++)
+         {
+             if (G_CheckSpot(playernum, &playerstarts[i]))
+             {
+-                playerstarts[i].type = playernum + 1;        // fake as other player 
++                playerstarts[i].type = playernum + 1;        // fake as other player
+                 P_SpawnPlayer(&playerstarts[i]);
+-                playerstarts[i].type = i + 1;                // restore 
++                playerstarts[i].type = i + 1;                // restore
+                 return;
+             }
+             // he's going to be inside something.  Too bad.
+@@ -13364,7 +13392,7 @@ void G_ScreenShot(void)
+ 
+ 
+ //
+-// G_DoCompleted 
++// G_DoCompleted
+ //
+ void G_ExitLevel(void)
+ {
+@@ -13392,7 +13420,7 @@ void G_DoCompleted(void)
+ 
+     for (i = 0; i < MAXPLAYERS; i++)
+         if (playeringame[i])
+-            G_PlayerFinishLevel(i);        // take away cards and stuff 
++            G_PlayerFinishLevel(i);        // take away cards and stuff
+ 
+     if (automapactive)
+         AM_Stop();
+@@ -13412,7 +13440,7 @@ void G_DoCompleted(void)
+     if ((gamemap == 8)
+         && (gamemode != commercial))
+     {
+-        // victory 
++        // victory
+         gameaction = ga_victory;
+         return;
+     }
+@@ -13420,7 +13448,7 @@ void G_DoCompleted(void)
+     if ((gamemap == 9)
+         && (gamemode != commercial))
+     {
+-        // exit secret level 
++        // exit secret level
+         for (i = 0; i < MAXPLAYERS; i++)
+             players[i].didsecret = true;
+     }
+@@ -13450,10 +13478,10 @@ void G_DoCompleted(void)
+     else
+     {
+         if (secretexit)
+-            wminfo.next = 8;         // go to secret level 
++            wminfo.next = 8;         // go to secret level
+         else if (gamemap == 9)
+         {
+-            // returning from secret level 
++            // returning from secret level
+             switch (gameepisode)
+             {
+                 case 1:
+@@ -13471,7 +13499,7 @@ void G_DoCompleted(void)
+             }
+         }
+         else
+-            wminfo.next = gamemap;          // go to next level 
++            wminfo.next = gamemap;          // go to next level
+     }
+ 
+     wminfo.maxkills = totalkills;
+@@ -13507,7 +13535,7 @@ void G_DoCompleted(void)
+ 
+ 
+ //
+-// G_WorldDone 
++// G_WorldDone
+ //
+ void G_WorldDone(void)
+ {
+@@ -13547,7 +13575,7 @@ void G_DoWorldDone(void)
+ 
+ //
+ // G_InitFromSavegame
+-// Can be called by the startup code or the menu task. 
++// Can be called by the startup code or the menu task.
+ //
+ 
+ void G_LoadGame(char* name)
+@@ -13569,13 +13597,13 @@ void G_DoLoadGame(void)
+     length = M_ReadFile(savename, &savebuffer);
+     save_p = savebuffer + SAVESTRINGSIZE;
+ 
+-    // skip the description field 
++    // skip the description field
+     doom_memset(vcheck, 0, sizeof(vcheck));
+     //doom_sprintf(vcheck, "version %i", VERSION);
+     doom_strcpy(vcheck, "version ");
+     doom_concat(vcheck, doom_itoa(VERSION, 10));
+     if (doom_strcmp((const char*)save_p, (const char*)vcheck))
+-        return;                                // bad version 
++        return;                                // bad version
+     save_p += VERSIONSIZE;
+ 
+     gameskill = *save_p++;
+@@ -13584,10 +13612,10 @@ void G_DoLoadGame(void)
+     for (i = 0; i < MAXPLAYERS; i++)
+         playeringame[i] = *save_p++;
+ 
+-    // load a base level 
++    // load a base level
+     G_InitNew(gameskill, gameepisode, gamemap);
+ 
+-    // get the times 
++    // get the times
+     a = *save_p++;
+     b = *save_p++;
+     c = *save_p++;
+@@ -13602,7 +13630,7 @@ void G_DoLoadGame(void)
+     if (*save_p != 0x1d)
+         I_Error("Error: Bad savegame");
+ 
+-    // done 
++    // done
+     Z_Free(savebuffer);
+ 
+     if (setsizeneeded)
+@@ -13616,7 +13644,7 @@ void G_DoLoadGame(void)
+ //
+ // G_SaveGame
+ // Called by the menu task.
+-// Description is a 24 byte text string 
++// Description is a 24 byte text string
+ //
+ void G_SaveGame(int slot, char* description)
+ {
+@@ -13671,7 +13699,7 @@ void G_DoSaveGame(void)
+     P_ArchiveThinkers();
+     P_ArchiveSpecials();
+ 
+-    *save_p++ = 0x1d;                // consistancy marker 
++    *save_p++ = 0x1d;                // consistancy marker
+ 
+     length = (int)(save_p - savebuffer);
+     if (length > SAVEGAMESIZE)
+@@ -13690,7 +13718,7 @@ void G_DoSaveGame(void)
+ //
+ // G_InitNew
+ // Can be called by the startup code or the menu task,
+-// consoleplayer, displayplayer, playeringame[] should be set. 
++// consoleplayer, displayplayer, playeringame[] should be set.
+ //
+ 
+ void G_DeferedInitNew(skill_t skill, int episode, int map)
+@@ -13788,11 +13816,11 @@ void G_InitNew(skill_t skill, int episode, int map)
+     }
+ 
+ 
+-    // force players to be initialized upon first level load         
++    // force players to be initialized upon first level load
+     for (i = 0; i < MAXPLAYERS; i++)
+         players[i].playerstate = PST_REBORN;
+ 
+-    usergame = true;                // will be set false if a demo 
++    usergame = true;                // will be set false if a demo
+     paused = false;
+     demoplayback = false;
+     automapactive = false;
+@@ -13835,47 +13863,59 @@ void G_InitNew(skill_t skill, int episode, int map)
+ 
+ 
+ //
+-// DEMO RECORDING 
+-// 
++// DEMO RECORDING
++//
++
++static inline int8_t  rd_i8(byte **p) { return (int8_t)*(*p)++; }
++static inline uint8_t rd_u8(byte **p) { return (uint8_t)*(*p)++; }
+ 
+ void G_ReadDemoTiccmd(ticcmd_t* cmd)
+ {
+     if (*demo_p == DEMOMARKER)
+     {
+-        // end of demo data stream 
++        // end of demo data stream
+         G_CheckDemoStatus();
+         return;
+     }
+-    cmd->forwardmove = ((signed char)*demo_p++);
+-    cmd->sidemove = ((signed char)*demo_p++);
+-    cmd->angleturn = ((unsigned char)*demo_p++) << 8;
+-    cmd->buttons = (unsigned char)*demo_p++;
++    cmd->forwardmove = rd_i8(&demo_p);
++    cmd->sidemove    = rd_i8(&demo_p);
++    // high byte, SIGNED (avoid UB: shifting a negative signed value is undefined)
++    {
++        const int8_t high = rd_i8(&demo_p);
++        cmd->angleturn = (int16_t)((uint16_t)(uint8_t)high << 8);
++    }
++    cmd->buttons     = rd_u8(&demo_p);
+ }
+ 
+ 
+ void G_WriteDemoTiccmd(ticcmd_t* cmd)
+ {
+-    if (gamekeydown['q'])           // press q to end demo recording 
++    if (gamekeydown['q'])           // press q to end demo recording
+         G_CheckDemoStatus();
+-    *demo_p++ = cmd->forwardmove;
+-    *demo_p++ = cmd->sidemove;
+-    *demo_p++ = (cmd->angleturn + 128) >> 8;
+-    *demo_p++ = cmd->buttons;
+-    demo_p -= 4;
++
++    // Ensure there is room for at least the next few commands and the end marker.
++    // The original code checked after writing, which can write past demoend.
+     if (demo_p > demoend - 16)
+     {
+-        // no more space 
++        // no more space
+         G_CheckDemoStatus();
+         return;
+     }
+ 
+-    G_ReadDemoTiccmd(cmd);         // make SURE it is exactly the same 
++    *demo_p++ = cmd->forwardmove;
++    *demo_p++ = cmd->sidemove;
++    // Avoid implementation-defined right shift of negative signed values.
++    *demo_p++ = (byte)((uint16_t)((int)cmd->angleturn + 128) >> 8);
++    *demo_p++ = cmd->buttons;
++    demo_p -= 4;
++
++    G_ReadDemoTiccmd(cmd);         // make SURE it is exactly the same
+ }
+ 
+ 
+ //
+-// G_RecordDemo 
+-// 
++// G_RecordDemo
++//
+ void G_RecordDemo(char* name)
+ {
+     int i;
+@@ -13917,7 +13957,7 @@ void G_BeginRecording(void)
+ 
+ 
+ //
+-// G_PlayDemo 
++// G_PlayDemo
+ //
+ 
+ 
+@@ -13965,7 +14005,7 @@ void G_DoPlayDemo(void)
+         netdemo = true;
+     }
+ 
+-    // don't spend a lot of time in loadlevel 
++    // don't spend a lot of time in loadlevel
+     precache = false;
+     G_InitNew(skill, episode, map);
+     precache = true;
+@@ -13975,7 +14015,7 @@ void G_DoPlayDemo(void)
+ }
+ 
+ //
+-// G_TimeDemo 
++// G_TimeDemo
+ //
+ void G_TimeDemo(char* name)
+ {
+@@ -14008,7 +14048,7 @@ doom_boolean G_CheckDemoStatus(void)
+         endtime = I_GetTime();
+         //I_Error("Error: timed %i gametics in %i realtics", gametic
+         //        , endtime - starttime);
+-        
++
+         doom_strcpy(error_buf, "Error: timed ");
+         doom_concat(error_buf, doom_itoa(gametic, 10));
+         doom_concat(error_buf, " gametics in ");
+@@ -14043,7 +14083,7 @@ doom_boolean G_CheckDemoStatus(void)
+         Z_Free(demobuffer);
+         demorecording = false;
+         //I_Error("Error: Demo %s recorded", demoname);
+-        
++
+         doom_strcpy(error_buf, "Error: Demo ");
+         doom_concat(error_buf, demoname);
+         doom_concat(error_buf, " recorded");
+@@ -15122,7 +15162,7 @@ SOCKET UDPsocket(void)
+     if (s < 0)
+     {
+         //I_Error("Error: can't create socket: %s", strerror(errno));
+-        
++
+         doom_strcpy(error_buf, "Error: can't create socket: ");
+         doom_concat(error_buf, strerror(errno));
+         I_Error(error_buf);
+@@ -15151,7 +15191,7 @@ void BindToLocalPort(SOCKET s, int port)
+     if (v == -1)
+     {
+         //I_Error("Error: BindToPort: bind: %s", strerror(errno));
+-        
++
+         doom_strcpy(error_buf, "Error: BindToPort: bind: ");
+         doom_concat(error_buf, strerror(errno));
+         I_Error(error_buf);
+@@ -15185,7 +15225,7 @@ void PacketSend(void)
+         sw.cmds[c].buttons = netbuffer->cmds[c].buttons;
+     }
+ 
+-    //doom_print ("sending %i\n",gametic);                
++    //doom_print ("sending %i\n",gametic);
+     c = sendto(sendsocket, (const char*)&sw, doomcom->datalength
+                , 0, (void*)&sendaddress[doomcom->remotenode]
+                , sizeof(sendaddress[doomcom->remotenode]));
+@@ -15219,7 +15259,7 @@ void PacketGet(void)
+         if (r != WSAEWOULDBLOCK)
+         {
+             //I_Error("Error: GetPacket: %i", r);
+-            
++
+             doom_strcpy(error_buf, "Error: GetPacket: ");
+             doom_concat(error_buf, doom_itoa(r, 10));
+             I_Error(error_buf);
+@@ -15228,7 +15268,7 @@ void PacketGet(void)
+         if (errno != EWOULDBLOCK)
+         {
+             //I_Error("Error: GetPacket: %s", strerror(errno));
+-            
++
+             doom_strcpy(error_buf, "Error: GetPacket: ");
+             doom_concat(error_buf, strerror(errno));
+             I_Error(error_buf);
+@@ -15301,7 +15341,7 @@ int GetLocalAddress(void)
+     if (v == -1)
+     {
+         //I_Error("Error: GetLocalAddress : gethostname: errno %d", errno);
+-        
++
+         doom_strcpy(error_buf, "Error: GetLocalAddress : gethostname: errno ");
+         doom_concat(error_buf, strerror(errno));
+         I_Error(error_buf);
+@@ -15420,7 +15460,7 @@ void I_InitNetwork(void)
+             if (!hostentry)
+             {
+                 //I_Error("Error: gethostbyname: couldn't find %s", myargv[i]);
+-                
++
+                 doom_strcpy(error_buf, "Error: gethostbyname: couldn't find ");
+                 doom_concat(error_buf, myargv[i]);
+                 I_Error(error_buf);
+@@ -15462,7 +15502,7 @@ void I_NetCmd(void)
+     else
+     {
+         //I_Error("Error: Bad net cmd: %i\n", doomcom->command);
+-        
++
+         doom_strcpy(error_buf, "Error: Bad net cmd: ");
+         doom_concat(error_buf, doom_itoa(doomcom->command, 10));
+         I_Error(error_buf);
+@@ -15800,7 +15840,7 @@ void I_SetChannels()
+ {
+     // Init internal lookups (raw data, mixing buffer, channels).
+     // This function sets up internal lookups used during
+-    //  the mixing process. 
++    //  the mixing process.
+     int i;
+     int j;
+ 
+@@ -16223,7 +16263,7 @@ void I_UpdateSound(void)
+     //  that is 512 values for two channels.
+     while (leftout != leftend)
+     {
+-        // Reset left/right value. 
++        // Reset left/right value.
+         dl = 0;
+         dr = 0;
+ 
+@@ -16235,7 +16275,7 @@ void I_UpdateSound(void)
+             // Check channel, if active.
+             if (channels[chan])
+             {
+-                // Get the raw data from the channel. 
++                // Get the raw data from the channel.
+                 sample = *channels[chan];
+                 // Add left and right part
+                 //  for this channel (sound)
+@@ -16287,10 +16327,10 @@ void I_UpdateSound(void)
+ //extern doom_sound_callbacks_t doom_sound_callbacks;
+ //extern doom_boolean skip_next_sound_update;
+ 
+-// 
++//
+ // This would be used to write out the mixbuffer
+ //  during each game loop update.
+-// Updates sound buffer and audio device at runtime. 
++// Updates sound buffer and audio device at runtime.
+ // It is called during Timer interrupt with SNDINTR.
+ // Mixing now done synchronous, and
+ //  only output be done asynchronous?
+@@ -16639,16 +16679,18 @@ byte* I_ZoneBase(int* size)
+ int I_GetTime(void)
+ {
+     int sec, usec;
+-    int newtics;
+-    static int basetime = 0;
++    static int basetime_sec;
++    static int base_inited = 0;
+ 
+     doom_gettime(&sec, &usec);
+-    if (!basetime)
+-        basetime = sec;
+-    // newtics = (sec - basetime) * TICRATE + usec * TICRATE / 1000000;
+ 
+-    newtics = (sec - basetime) * TICRATE + (usec / 1000000) * TICRATE + ((usec % 1000000) * TICRATE) / 1000000; // james
+-    return newtics;
++    if (!base_inited) {
++        basetime_sec = sec;
++        base_inited = 1;
++    }
++
++    // usec is 0..999999
++    return (sec - basetime_sec) * TICRATE + (usec * TICRATE) / 1000000;
+ }
+ 
+ 
+@@ -21565,7 +21607,9 @@ void cht_GetParam(cheatseq_t* cht, char* buffer)
+ }
+ fixed_t FixedMul(fixed_t a, fixed_t b)
+ {
+-    return ((long long)a * (long long)b) >> FRACBITS;
++    // 16.16 fixed point multiply: (a*b)>>FRACBITS, using a 64-bit intermediate.
++    typedef __INT64_TYPE__ doom_i64;
++    return (fixed_t)(((doom_i64)a * (doom_i64)b) >> FRACBITS);
+ }
+ 
+ 
+@@ -21580,6 +21624,10 @@ fixed_t FixedMul(fixed_t a, fixed_t b)
+ 
+ fixed_t FixedDiv(fixed_t a, fixed_t b)
+ {
++    // Safe against divide-by-zero: saturate to min/max based on sign.
++    if (b == 0)
++        return (a < 0) ? DOOM_MININT : DOOM_MAXINT;
++
+     if ((doom_abs(a) >> 14) >= doom_abs(b))
+         return (a ^ b) < 0 ? DOOM_MININT : DOOM_MAXINT;
+     return FixedDiv2(a, b);
+@@ -21587,13 +21635,31 @@ fixed_t FixedDiv(fixed_t a, fixed_t b)
+ 
+ fixed_t FixedDiv2(fixed_t a, fixed_t b)
+ {
+-    double c;
++#ifdef FIXEDDIV2_USE_DOUBLE
++    // Debug/reference implementation (floating point).
++    if (b == 0)
++        return (a < 0) ? DOOM_MININT : DOOM_MAXINT;
+ 
+-    c = ((double)a) / ((double)b) * FRACUNIT;
+-
+-    if (c >= 2147483647.0 || c < -2147483648.0)
+-        I_Error("Error: FixedDiv: divide by zero");
++    const double c = ((double)a) * (double)FRACUNIT / (double)b;
++    if (c > (double)DOOM_MAXINT) return DOOM_MAXINT;
++    if (c < (double)DOOM_MININT) return DOOM_MININT;
+     return (fixed_t)c;
++#else
++    // 16.16 fixed point divide: (a<<FRACBITS)/b, saturating, using a 64-bit intermediate.
++    typedef __INT64_TYPE__ doom_i64;
++
++    if (b == 0)
++        return (a < 0) ? DOOM_MININT : DOOM_MAXINT;
++
++    // Avoid UB: left-shifting a negative signed value is undefined.
++    const doom_i64 num = (doom_i64)a * (doom_i64)FRACUNIT;
++    const doom_i64 den = (doom_i64)b;
++    const doom_i64 q = num / den;
++
++    if (q > (doom_i64)DOOM_MAXINT) return DOOM_MAXINT;
++    if (q < (doom_i64)DOOM_MININT) return DOOM_MININT;
++    return (fixed_t)q;
++#endif
+ }
+ 
+ 
+@@ -21782,7 +21848,7 @@ menu_custom_text_t menu_custom_texts[] =
+     {"TXT_ARUN", {
+         {"M_SGTTL", 90, 17, 0, 0}, // A
+         {"M_GDLOW", 0, 10, 17, 3}, // l
+-        {"M_GDLOW", 26, 16, 17 + 10, 3}, // 
++        {"M_GDLOW", 26, 16, 17 + 10, 3}, //
+         {"M_DISP", 57, 30, 17 + 10 + 16, 0}, // ay
+         {"M_RDTHIS", 99, 14, 17 + 10 + 16 + 30, 0}, // s
+         {"M_RDTHIS", 0, 16, 17 + 10 + 16 + 30 + 14 + 7, 0}, // R
+@@ -24054,7 +24120,7 @@ int M_ReadFile(char const* name, byte** buffer)
+     if (handle == 0)
+     {
+         //I_Error("Error: Couldn't read file %s", name);
+-        
++
+         doom_strcpy(error_buf, "Error: Couldn't read file ");
+         doom_concat(error_buf, name);
+         I_Error(error_buf);
+@@ -24069,7 +24135,7 @@ int M_ReadFile(char const* name, byte** buffer)
+     if (count < length)
+     {
+         //I_Error("Error: Couldn't read file %s", name);
+-        
++
+         doom_strcpy(error_buf, "Error: Couldn't read file ");
+         doom_concat(error_buf, name);
+         I_Error(error_buf);
+@@ -24387,7 +24453,7 @@ void M_ClearRandom(void)
+ // Swap 16bit, that is, MSB and LSB byte.
+ unsigned short SwapSHORT(unsigned short x)
+ {
+-    // No masking with 0xFF should be necessary. 
++    // No masking with 0xFF should be necessary.
+     return (x >> 8) | (x << 8);
+ }
+ 
+@@ -26141,7 +26207,7 @@ void A_Tracer(mobj_t* actor)
+     if (gametic & 3)
+         return;
+ 
+-    // spawn a puff of smoke behind the rocket                
++    // spawn a puff of smoke behind the rocket
+     P_SpawnPuff(actor->x, actor->y, actor->z);
+ 
+     th = P_SpawnMobj(actor->x - actor->momx,
+@@ -26159,7 +26225,7 @@ void A_Tracer(mobj_t* actor)
+     if (!dest || dest->health <= 0)
+         return;
+ 
+-    // change angle        
++    // change angle
+     exact = R_PointToAngle2(actor->x,
+                             actor->y,
+                             dest->x,
+@@ -26446,7 +26512,7 @@ void A_VileAttack(mobj_t* actor)
+ // Mancubus attack,
+ // firing three missiles (bruisers)
+ // in three different directions?
+-// Doesn't look like it. 
++// Doesn't look like it.
+ //
+ void A_FatRaise(mobj_t* actor)
+ {
+@@ -26604,7 +26670,7 @@ void A_PainShootSkull(mobj_t* actor, angle_t angle)
+ //
+ // A_PainAttack
+ // Spawn a lost soul and launch it at the target
+-// 
++//
+ void A_PainAttack(mobj_t* actor)
+ {
+     if (!actor->target)
+@@ -27613,27 +27679,27 @@ P_GiveAmmo
+   int                num )
+ {
+     int                oldammo;
+-        
++
+     if (ammo == am_noammo)
+         return false;
+-                
++
+     if (ammo < 0 || ammo > NUMAMMO)
+     {
+         //I_Error ("P_GiveAmmo: bad type %i", ammo);
+-        
++
+         doom_strcpy(error_buf, "P_GiveAmmo: bad type ");
+         doom_concat(error_buf, doom_itoa(ammo, 10));
+         I_Error(error_buf);
+     }
+-                
++
+     if ( player->ammo[ammo] == player->maxammo[ammo]  )
+         return false;
+-                
++
+     if (num)
+         num *= clipammo[ammo];
+     else
+         num = clipammo[ammo]/2;
+-    
++
+     if (gameskill == sk_baby
+         || gameskill == sk_nightmare)
+     {
+@@ -27641,19 +27707,19 @@ P_GiveAmmo
+         // you'll need in nightmare
+         num <<= 1;
+     }
+-    
+-                
++
++
+     oldammo = player->ammo[ammo];
+     player->ammo[ammo] += num;
+ 
+     if (player->ammo[ammo] > player->maxammo[ammo])
+         player->ammo[ammo] = player->maxammo[ammo];
+ 
+-    // If non zero ammo, 
++    // If non zero ammo,
+     // don't change up weapons,
+     // player was lower on purpose.
+     if (oldammo)
+-        return true;        
++        return true;
+ 
+     // We were down to zero,
+     // so select a new weapon.
+@@ -27669,7 +27735,7 @@ P_GiveAmmo
+                 player->pendingweapon = wp_pistol;
+         }
+         break;
+-        
++
+       case am_shell:
+         if (player->readyweapon == wp_fist
+             || player->readyweapon == wp_pistol)
+@@ -27678,7 +27744,7 @@ P_GiveAmmo
+                 player->pendingweapon = wp_shotgun;
+         }
+         break;
+-        
++
+       case am_cell:
+         if (player->readyweapon == wp_fist
+             || player->readyweapon == wp_pistol)
+@@ -27687,7 +27753,7 @@ P_GiveAmmo
+                 player->pendingweapon = wp_plasma;
+         }
+         break;
+-        
++
+       case am_misl:
+         if (player->readyweapon == wp_fist)
+         {
+@@ -27697,7 +27763,7 @@ P_GiveAmmo
+       default:
+         break;
+     }
+-        
++
+     return true;
+ }
+ 
+@@ -27714,7 +27780,7 @@ P_GiveWeapon
+ {
+     doom_boolean        gaveammo;
+     doom_boolean        gaveweapon;
+-        
++
+     if (netgame
+         && (deathmatch!=2)
+          && !dropped )
+@@ -27736,7 +27802,7 @@ P_GiveWeapon
+             S_StartSound (0, sfx_wpnup);
+         return false;
+     }
+-        
++
+     if (weaponinfo[weapon].ammo != am_noammo)
+     {
+         // give one clip with a dropped weapon,
+@@ -27748,7 +27814,7 @@ P_GiveWeapon
+     }
+     else
+         gaveammo = false;
+-        
++
+     if (player->weaponowned[weapon])
+         gaveweapon = false;
+     else
+@@ -27757,11 +27823,11 @@ P_GiveWeapon
+         player->weaponowned[weapon] = true;
+         player->pendingweapon = weapon;
+     }
+-        
++
+     return (gaveweapon || gaveammo);
+ }
+ 
+- 
++
+ 
+ //
+ // P_GiveBody
+@@ -27774,12 +27840,12 @@ P_GiveBody
+ {
+     if (player->health >= MAXHEALTH)
+         return false;
+-                
++
+     player->health += num;
+     if (player->health > MAXHEALTH)
+         player->health = MAXHEALTH;
+     player->mo->health = player->health;
+-        
++
+     return true;
+ }
+ 
+@@ -27796,14 +27862,14 @@ P_GiveArmor
+   int                armortype )
+ {
+     int                hits;
+-        
++
+     hits = armortype*100;
+     if (player->armorpoints >= hits)
+         return false;        // don't pick up
+-                
++
+     player->armortype = armortype;
+     player->armorpoints = hits;
+-        
++
+     return true;
+ }
+ 
+@@ -27819,7 +27885,7 @@ P_GiveCard
+ {
+     if (player->cards[card])
+         return;
+-    
++
+     player->bonuscount = BONUSADD;
+     player->cards[card] = 1;
+ }
+@@ -27838,36 +27904,36 @@ P_GivePower
+         player->powers[power] = INVULNTICS;
+         return true;
+     }
+-    
++
+     if (power == pw_invisibility)
+     {
+         player->powers[power] = INVISTICS;
+         player->mo->flags |= MF_SHADOW;
+         return true;
+     }
+-    
++
+     if (power == pw_infrared)
+     {
+         player->powers[power] = INFRATICS;
+         return true;
+     }
+-    
++
+     if (power == pw_ironfeet)
+     {
+         player->powers[power] = IRONTICS;
+         return true;
+     }
+-    
++
+     if (power == pw_strength)
+     {
+         P_GiveBody (player, 100);
+         player->powers[power] = 1;
+         return true;
+     }
+-        
++
+     if (player->powers[power])
+         return false;        // already got it
+-                
++
+     player->powers[power] = 1;
+     return true;
+ }
+@@ -27886,7 +27952,7 @@ P_TouchSpecialThing
+     int                i;
+     fixed_t        delta;
+     int                sound;
+-                
++
+     delta = special->z - toucher->z;
+ 
+     if (delta > toucher->height
+@@ -27895,9 +27961,9 @@ P_TouchSpecialThing
+         // out of reach
+         return;
+     }
+-    
+-        
+-    sound = sfx_itemup;        
++
++
++    sound = sfx_itemup;
+     player = toucher->player;
+ 
+     // Dead thing touching.
+@@ -27914,13 +27980,13 @@ P_TouchSpecialThing
+             return;
+         player->message = GOTARMOR;
+         break;
+-                
++
+       case SPR_ARM2:
+         if (!P_GiveArmor (player, 2))
+             return;
+         player->message = GOTMEGA;
+         break;
+-        
++
+         // bonus items
+       case SPR_BON1:
+         player->health++;                // can go over 100%
+@@ -27929,7 +27995,7 @@ P_TouchSpecialThing
+         player->mo->health = player->health;
+         player->message = GOTHTHBONUS;
+         break;
+-        
++
+       case SPR_BON2:
+         player->armorpoints++;                // can go over 100%
+         if (player->armorpoints > 200)
+@@ -27938,7 +28004,7 @@ P_TouchSpecialThing
+             player->armortype = 1;
+         player->message = GOTARMBONUS;
+         break;
+-        
++
+       case SPR_SOUL:
+         player->health += 100;
+         if (player->health > 200)
+@@ -27947,7 +28013,7 @@ P_TouchSpecialThing
+         player->message = GOTSUPER;
+         sound = sfx_getpow;
+         break;
+-        
++
+       case SPR_MEGA:
+         if (gamemode != commercial)
+             return;
+@@ -27957,7 +28023,7 @@ P_TouchSpecialThing
+         player->message = GOTMSPHERE;
+         sound = sfx_getpow;
+         break;
+-        
++
+         // cards
+         // leave cards for everyone
+       case SPR_BKEY:
+@@ -27967,7 +28033,7 @@ P_TouchSpecialThing
+         if (!netgame)
+             break;
+         return;
+-        
++
+       case SPR_YKEY:
+         if (!player->cards[it_yellowcard])
+             player->message = GOTYELWCARD;
+@@ -27975,7 +28041,7 @@ P_TouchSpecialThing
+         if (!netgame)
+             break;
+         return;
+-        
++
+       case SPR_RKEY:
+         if (!player->cards[it_redcard])
+             player->message = GOTREDCARD;
+@@ -27983,7 +28049,7 @@ P_TouchSpecialThing
+         if (!netgame)
+             break;
+         return;
+-        
++
+       case SPR_BSKU:
+         if (!player->cards[it_blueskull])
+             player->message = GOTBLUESKUL;
+@@ -27991,7 +28057,7 @@ P_TouchSpecialThing
+         if (!netgame)
+             break;
+         return;
+-        
++
+       case SPR_YSKU:
+         if (!player->cards[it_yellowskull])
+             player->message = GOTYELWSKUL;
+@@ -27999,7 +28065,7 @@ P_TouchSpecialThing
+         if (!netgame)
+             break;
+         return;
+-        
++
+       case SPR_RSKU:
+         if (!player->cards[it_redskull])
+             player->message = GOTREDSKULL;
+@@ -28007,14 +28073,14 @@ P_TouchSpecialThing
+         if (!netgame)
+             break;
+         return;
+-        
++
+         // medikits, heals
+       case SPR_STIM:
+         if (!P_GiveBody (player, 10))
+             return;
+         player->message = GOTSTIM;
+         break;
+-        
++
+       case SPR_MEDI:
+         if (!P_GiveBody (player, 25))
+             return;
+@@ -28025,7 +28091,7 @@ P_TouchSpecialThing
+             player->message = GOTMEDIKIT;
+         break;
+ 
+-        
++
+         // power ups
+       case SPR_PINV:
+         if (!P_GivePower (player, pw_invulnerability))
+@@ -28033,7 +28099,7 @@ P_TouchSpecialThing
+         player->message = GOTINVUL;
+         sound = sfx_getpow;
+         break;
+-        
++
+       case SPR_PSTR:
+         if (!P_GivePower (player, pw_strength))
+             return;
+@@ -28042,35 +28108,35 @@ P_TouchSpecialThing
+             player->pendingweapon = wp_fist;
+         sound = sfx_getpow;
+         break;
+-        
++
+       case SPR_PINS:
+         if (!P_GivePower (player, pw_invisibility))
+             return;
+         player->message = GOTINVIS;
+         sound = sfx_getpow;
+         break;
+-        
++
+       case SPR_SUIT:
+         if (!P_GivePower (player, pw_ironfeet))
+             return;
+         player->message = GOTSUIT;
+         sound = sfx_getpow;
+         break;
+-        
++
+       case SPR_PMAP:
+         if (!P_GivePower (player, pw_allmap))
+             return;
+         player->message = GOTMAP;
+         sound = sfx_getpow;
+         break;
+-        
++
+       case SPR_PVIS:
+         if (!P_GivePower (player, pw_infrared))
+             return;
+         player->message = GOTVISOR;
+         sound = sfx_getpow;
+         break;
+-        
++
+         // ammo
+       case SPR_CLIP:
+         if (special->flags & MF_DROPPED)
+@@ -28085,49 +28151,49 @@ P_TouchSpecialThing
+         }
+         player->message = GOTCLIP;
+         break;
+-        
++
+       case SPR_AMMO:
+         if (!P_GiveAmmo (player, am_clip,5))
+             return;
+         player->message = GOTCLIPBOX;
+         break;
+-        
++
+       case SPR_ROCK:
+         if (!P_GiveAmmo (player, am_misl,1))
+             return;
+         player->message = GOTROCKET;
+         break;
+-        
++
+       case SPR_BROK:
+         if (!P_GiveAmmo (player, am_misl,5))
+             return;
+         player->message = GOTROCKBOX;
+         break;
+-        
++
+       case SPR_CELL:
+         if (!P_GiveAmmo (player, am_cell,1))
+             return;
+         player->message = GOTCELL;
+         break;
+-        
++
+       case SPR_CELP:
+         if (!P_GiveAmmo (player, am_cell,5))
+             return;
+         player->message = GOTCELLBOX;
+         break;
+-        
++
+       case SPR_SHEL:
+         if (!P_GiveAmmo (player, am_shell,1))
+             return;
+         player->message = GOTSHELLS;
+         break;
+-        
++
+       case SPR_SBOX:
+         if (!P_GiveAmmo (player, am_shell,5))
+             return;
+         player->message = GOTSHELLBOX;
+         break;
+-        
++
+       case SPR_BPAK:
+         if (!player->backpack)
+         {
+@@ -28139,61 +28205,61 @@ P_TouchSpecialThing
+             P_GiveAmmo (player, i, 1);
+         player->message = GOTBACKPACK;
+         break;
+-        
++
+         // weapons
+       case SPR_BFUG:
+         if (!P_GiveWeapon (player, wp_bfg, false) )
+             return;
+         player->message = GOTBFG9000;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-        
++
+       case SPR_MGUN:
+         if (!P_GiveWeapon (player, wp_chaingun, special->flags&MF_DROPPED) )
+             return;
+         player->message = GOTCHAINGUN;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-        
++
+       case SPR_CSAW:
+         if (!P_GiveWeapon (player, wp_chainsaw, false) )
+             return;
+         player->message = GOTCHAINSAW;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-        
++
+       case SPR_LAUN:
+         if (!P_GiveWeapon (player, wp_missile, false) )
+             return;
+         player->message = GOTLAUNCHER;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-        
++
+       case SPR_PLAS:
+         if (!P_GiveWeapon (player, wp_plasma, false) )
+             return;
+         player->message = GOTPLASMA;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-        
++
+       case SPR_SHOT:
+         if (!P_GiveWeapon (player, wp_shotgun, special->flags&MF_DROPPED ) )
+             return;
+         player->message = GOTSHOTGUN;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-                
++
+       case SPR_SGN2:
+         if (!P_GiveWeapon (player, wp_supershotgun, special->flags&MF_DROPPED ) )
+             return;
+         player->message = GOTSHOTGUN2;
+-        sound = sfx_wpnup;        
++        sound = sfx_wpnup;
+         break;
+-                
++
+       default:
+         I_Error ("P_SpecialThing: Unknown gettable thing");
+     }
+-        
++
+     if (special->flags & MF_COUNTITEM)
+         player->itemcount++;
+     P_RemoveMobj (special);
+@@ -28213,7 +28279,7 @@ P_KillMobj
+ {
+     mobjtype_t        item;
+     mobj_t*        mo;
+-        
++
+     target->flags &= ~(MF_SHOOTABLE|MF_FLOAT|MF_SKULLFLY);
+ 
+     if (target->type != MT_SKULL)
+@@ -28226,7 +28292,7 @@ P_KillMobj
+     {
+         // count for intermission
+         if (target->flags & MF_COUNTKILL)
+-            source->player->killcount++;        
++            source->player->killcount++;
+ 
+         if (target->player)
+             source->player->frags[target->player-players]++;
+@@ -28237,13 +28303,13 @@ P_KillMobj
+         // even those caused by other monsters
+         players[0].killcount++;
+     }
+-    
++
+     if (target->player)
+     {
+         // count environment kills against you
+-        if (!source)        
++        if (!source)
+             target->player->frags[target->player-players]++;
+-                        
++
+         target->flags &= ~MF_SOLID;
+         target->player->playerstate = PST_DEAD;
+         P_DropWeapon (target->player);
+@@ -28255,10 +28321,10 @@ P_KillMobj
+             // switch view prior to dying
+             AM_Stop ();
+         }
+-        
++
+     }
+ 
+-    if (target->health < -target->info->spawnhealth 
++    if (target->health < -target->info->spawnhealth
+         && target->info->xdeathstate)
+     {
+         P_SetMobjState (target, target->info->xdeathstate);
+@@ -28269,7 +28335,7 @@ P_KillMobj
+ 
+     if (target->tics < 1)
+         target->tics = 1;
+-                
++
+     //        I_StartSound (&actor->r, actor->info->deathsound);
+ 
+ 
+@@ -28282,15 +28348,15 @@ P_KillMobj
+       case MT_POSSESSED:
+         item = MT_CLIP;
+         break;
+-        
++
+       case MT_SHOTGUY:
+         item = MT_SHOTGUN;
+         break;
+-        
++
+       case MT_CHAINGUY:
+         item = MT_CHAINGUN;
+         break;
+-        
++
+       default:
+         return;
+     }
+@@ -28325,10 +28391,10 @@ P_DamageMobj
+     player_t*        player;
+     fixed_t        thrust;
+     int                temp;
+-        
++
+     if ( !(target->flags & MF_SHOOTABLE) )
+         return;        // shouldn't happen...
+-                
++
+     if (target->health <= 0)
+         return;
+ 
+@@ -28336,11 +28402,11 @@ P_DamageMobj
+     {
+         target->momx = target->momy = target->momz = 0;
+     }
+-        
++
+     player = target->player;
+     if (player && gameskill == sk_baby)
+         damage >>= 1;         // take half damage in trainer mode
+-                
++
+ 
+     // Some close combat weapons should not
+     // inflict thrust and push the victim out of reach,
+@@ -28355,7 +28421,7 @@ P_DamageMobj
+                                 inflictor->y,
+                                 target->x,
+                                 target->y);
+-                
++
+         thrust = damage*(FRACUNIT>>3)*100/target->info->mass;
+ 
+         // make fall forwards sometimes
+@@ -28367,12 +28433,12 @@ P_DamageMobj
+             ang += ANG180;
+             thrust *= 4;
+         }
+-                
++
+         ang >>= ANGLETOFINESHIFT;
+         target->momx += FixedMul (thrust, finecosine[ang]);
+         target->momy += FixedMul (thrust, finesine[ang]);
+     }
+-    
++
+     // player specific
+     if (player)
+     {
+@@ -28382,7 +28448,7 @@ P_DamageMobj
+         {
+             damage = target->health - 1;
+         }
+-        
++
+ 
+         // Below certain threshold,
+         // ignore damage in GOD mode, or with INVUL power.
+@@ -28392,14 +28458,14 @@ P_DamageMobj
+         {
+             return;
+         }
+-        
++
+         if (player->armortype)
+         {
+             if (player->armortype == 1)
+                 saved = damage/3;
+             else
+                 saved = damage/2;
+-            
++
+             if (player->armorpoints <= saved)
+             {
+                 // armor is used up
+@@ -28412,21 +28478,21 @@ P_DamageMobj
+         player->health -= damage;         // mirror mobj health here for Dave
+         if (player->health < 0)
+             player->health = 0;
+-        
++
+         player->attacker = source;
+         player->damagecount += damage;        // add damage after armor / invuln
+ 
+         if (player->damagecount > 100)
+             player->damagecount = 100;        // teleport stomp does 10k points...
+-        
++
+         temp = damage < 100 ? damage : 100;
+ 
+         if (player == &players[consoleplayer])
+             I_Tactile (40,10,40+temp*2);
+     }
+-    
+-    // do the damage        
+-    target->health -= damage;        
++
++    // do the damage
++    target->health -= damage;
+     if (target->health <= 0)
+     {
+         P_KillMobj (source, target);
+@@ -28437,11 +28503,11 @@ P_DamageMobj
+          && !(target->flags&MF_SKULLFLY) )
+     {
+         target->flags |= MF_JUSTHIT;        // fight back!
+-        
++
+         P_SetMobjState (target, target->info->painstate);
+     }
+-                        
+-    target->reactiontime = 0;                // we're awake now...        
++
++    target->reactiontime = 0;                // we're awake now...
+ 
+     if ( (!target->threshold || target->type == MT_VILE)
+          && source && source != target
+@@ -28455,7 +28521,7 @@ P_DamageMobj
+             && target->info->seestate != S_NULL)
+             P_SetMobjState (target, target->info->seestate);
+     }
+-                        
++
+ }
+ 
+ void T_FireFlicker(fireflicker_t* flick)
+@@ -28800,7 +28866,7 @@ extern fixed_t bottomslope;
+ 
+ //
+ // TELEPORT MOVE
+-// 
++//
+ 
+ //
+ // PIT_StompThing
+@@ -29074,7 +29140,7 @@ doom_boolean PIT_CheckThing(mobj_t* thing)
+ // P_CheckPosition
+ // This is purely informative, nothing is modified
+ // (except things picked up).
+-// 
++//
+ // in:
+ //  a mobj_t (can be valid or invalid)
+ //  a position to be checked
+@@ -29978,7 +30044,7 @@ doom_boolean PIT_ChangeSector(mobj_t* thing)
+         mo->momy = (P_Random() - P_Random()) << 12;
+     }
+ 
+-    // keep checking (crush other things)        
++    // keep checking (crush other things)
+     return true;
+ }
+ 
+@@ -30330,7 +30396,7 @@ void P_SetThingPosition(mobj_t* thing)
+     // link into blockmap
+     if (!(thing->flags & MF_NOBLOCKMAP))
+     {
+-        // inert things don't need to be in blockmap                
++        // inert things don't need to be in blockmap
+         blockx = (thing->x - bmaporgx) >> MAPBLOCKSHIFT;
+         blocky = (thing->y - bmaporgy) >> MAPBLOCKSHIFT;
+ 
+@@ -30564,7 +30630,7 @@ doom_boolean PIT_AddThingIntercepts(mobj_t* thing)
+ // P_TraverseIntercepts
+ // Returns true if the traverser function returns true
+ // for all lines.
+-// 
++//
+ doom_boolean P_TraverseIntercepts(traverser_t func, fixed_t maxfrac)
+ {
+     int count;
+@@ -30589,7 +30655,7 @@ doom_boolean P_TraverseIntercepts(traverser_t func, fixed_t maxfrac)
+         }
+ 
+         if (dist > maxfrac)
+-            return true;        // checked everything in range                
++            return true;        // checked everything in range
+ 
+ #if 0  // UNUSED
+         {
+@@ -30805,7 +30871,7 @@ doom_boolean P_SetMobjState(mobj_t* mobj, statenum_t state)
+ 
+ 
+ //
+-// P_ExplodeMissile  
++// P_ExplodeMissile
+ //
+ void P_ExplodeMissile(mobj_t* mo)
+ {
+@@ -30826,7 +30892,7 @@ void P_ExplodeMissile(mobj_t* mo)
+ 
+ 
+ //
+-// P_XYMovement  
++// P_XYMovement
+ //
+ void P_XYMovement(mobj_t* mo)
+ {
+@@ -31291,7 +31357,7 @@ void P_RespawnSpecials(void)
+ 
+     // only respawn items in deathmatch
+     if (deathmatch != 2)
+-        return; // 
++        return; //
+ 
+     // nothing left to respawn?
+     if (iquehead == iquetail)
+@@ -31460,8 +31526,8 @@ void P_SpawnMapThing(mapthing_t* mthing)
+         //I_Error("Error: P_SpawnMapThing: Unknown type %i at (%i, %i)",
+         //        mthing->type,
+         //        mthing->x, mthing->y);
+-        
+-        
++
++
+         doom_strcpy(error_buf, "Error: P_SpawnMapThing: Unknown type ");
+         doom_concat(error_buf, doom_itoa(mthing->type, 10));
+         doom_concat(error_buf, " at (");
+@@ -31537,7 +31603,7 @@ void P_SpawnPuff(fixed_t x, fixed_t y, fixed_t z)
+ 
+ //
+ // P_SpawnBlood
+-// 
++//
+ void P_SpawnBlood(fixed_t x, fixed_t y, fixed_t z, int damage)
+ {
+     mobj_t* th;
+@@ -31943,7 +32009,7 @@ void P_RemoveActivePlat(plat_t* plat)
+ #define WEAPONTOP (32*FRACUNIT)
+ 
+ // plasma cells for a bfg attack
+-#define BFGCELLS 40     
++#define BFGCELLS 40
+ 
+ 
+ fixed_t swingx;
+@@ -32953,7 +33019,7 @@ void P_UnArchiveThinkers(void)
+             default:
+             {
+                 //I_Error("Error: Unknown tclass %i in savegame", tclass);
+-                
++
+                 doom_strcpy(error_buf, "Error: Unknown tclass ");
+                 doom_concat(error_buf, doom_itoa(tclass, 10));
+                 doom_concat(error_buf, " in savegame");
+@@ -33217,7 +33283,7 @@ void P_UnArchiveSpecials(void)
+             {
+                 //I_Error("Error: P_UnarchiveSpecials:Unknown tclass %i "
+                 //        "in savegame", tclass);
+-                
++
+                 doom_strcpy(error_buf, "Error: P_UnarchiveSpecials:Unknown tclass ");
+                 doom_concat(error_buf, doom_itoa(tclass, 10));
+                 doom_concat(error_buf, " in savegame");
+@@ -33508,7 +33574,7 @@ void P_LoadThings(int lump)
+         if (spawn == false)
+             break;
+ 
+-        // Do spawn all other stuff. 
++        // Do spawn all other stuff.
+         mt->x = SHORT(mt->x);
+         mt->y = SHORT(mt->y);
+         mt->angle = SHORT(mt->angle);
+@@ -33703,7 +33769,7 @@ void P_GroupLines(void)
+         }
+     }
+ 
+-    // build line tables for each sector        
++    // build line tables for each sector
+     linebuffer = Z_Malloc(total * sizeof(line_t*), PU_LEVEL, 0);
+     sector = sectors;
+     for (i = 0; i < numsectors; i++, sector++)
+@@ -33808,7 +33874,7 @@ void P_SetupLevel(int episode, int map, int playermask, skill_t skill)
+ 
+     leveltime = 0;
+ 
+-    // note: most of this ordering is important        
++    // note: most of this ordering is important
+     P_LoadBlockMap(lumpnum + ML_BLOCKMAP);
+     P_LoadVertexes(lumpnum + ML_VERTEXES);
+     P_LoadSectors(lumpnum + ML_SECTORS);
+@@ -33971,7 +34037,7 @@ doom_boolean P_CrossSubsector(int num)
+         //I_Error("Error: P_CrossSubsector: ss %i with numss = %i",
+         //        num,
+         //        numsubsectors);
+-        
++
+         doom_strcpy(error_buf, "Error: P_CrossSubsector: ss ");
+         doom_concat(error_buf, doom_itoa(num, 10));
+         doom_concat(error_buf, " with numss = ");
+@@ -34064,7 +34130,7 @@ doom_boolean P_CrossSubsector(int num)
+         }
+ 
+         if (topslope <= bottomslope)
+-            return false; // stop                                
++            return false; // stop
+     }
+ 
+     // passed the subsector ok
+@@ -34108,7 +34174,7 @@ doom_boolean P_CrossBSPNode(int bspnum)
+         return true;
+     }
+ 
+-    // cross the ending side                
++    // cross the ending side
+     return P_CrossBSPNode(bsp->children[side ^ 1]);
+ }
+ 
+@@ -34299,7 +34365,7 @@ void P_InitPicAnims(void)
+             //I_Error("Error: P_InitPicAnims: bad cycle from %s to %s",
+             //        animdefs[i].startname,
+             //        animdefs[i].endname);
+-            
++
+             doom_strcpy(error_buf, "Error: P_InitPicAnims: bad cycle from ");
+             doom_concat(error_buf, animdefs[i].startname);
+             doom_concat(error_buf, " to ");
+@@ -34464,7 +34530,7 @@ fixed_t P_FindNextHighestFloor(sector_t* sec, int currentheight)
+ 
+     min = heightlist[0];
+ 
+-    // Range checking? 
++    // Range checking?
+     for (i = 1; i < h; i++)
+         if (heightlist[i] < min)
+             min = heightlist[i];
+@@ -35149,8 +35215,8 @@ void P_PlayerInSpecialSector(player_t* player)
+             //I_Error("Error: P_PlayerInSpecialSector: "
+             //        "unknown special %i",
+             //        sector->special);
+-            
+-            
++
++
+             doom_strcpy(error_buf, "Error: P_PlayerInSpecialSector: unknown special ");
+             doom_concat(error_buf, doom_itoa(sector->special, 10));
+             I_Error(error_buf);
+@@ -35674,7 +35740,7 @@ doom_boolean P_UseSpecialLine(mobj_t* thing, line_t* line, int side)
+     }
+ 
+ 
+-    // do something  
++    // do something
+     switch (line->special)
+     {
+         // MANUALS
+@@ -36195,7 +36261,7 @@ void P_Ticker(void)
+ #define INVERSECOLORMAP 32
+ 
+ // 16 pixels of bob
+-#define MAXBOB 0x100000        
++#define MAXBOB 0x100000
+ 
+ #define ANG5 (ANG90/18)
+ 
+@@ -36588,7 +36654,7 @@ void R_ClearDrawSegs(void)
+ // Does handle solid walls,
+ //  e.g. single sided LineDefs (middle texture)
+ //  that entirely block the view.
+-// 
++//
+ void R_ClipSolidWallSegment(int first, int last)
+ {
+     cliprange_t* next;
+@@ -36978,7 +37044,7 @@ void R_Subsector(int num)
+         //        num,
+         //        numsubsectors);
+ 
+-        
++
+         doom_strcpy(error_buf, "Error: R_Subsector: ss ");
+         doom_concat(error_buf, doom_itoa(num, 10));
+         doom_concat(error_buf, " with numss = ");
+@@ -37383,7 +37449,7 @@ void R_GenerateLookup(int texnum)
+             {
+                 //I_Error("Error: R_GenerateLookup: texture %i is >64k",
+                 //        texnum);
+-                
++
+                 doom_strcpy(error_buf, "Error: R_GenerateLookup: texture ");
+                 doom_concat(error_buf, doom_itoa(texnum, 10));
+                 doom_concat(error_buf, " is >64k");
+@@ -37559,7 +37625,7 @@ void R_InitTextures(void)
+             {
+                 //I_Error("Error: R_InitTextures: Missing patch in texture %s",
+                 //        texture->name);
+-                
++
+                 doom_strcpy(error_buf, "Error: R_InitTextures: Missing patch in texture ");
+                 doom_concat(error_buf, texture->name);
+                 I_Error(error_buf);
+@@ -37582,7 +37648,7 @@ void R_InitTextures(void)
+     if (maptex2)
+         Z_Free(maptex2);
+ 
+-    // Precalculate whatever possible.        
++    // Precalculate whatever possible.
+     for (i = 0; i < numtextures; i++)
+         R_GenerateLookup(i);
+ 
+@@ -37654,7 +37720,7 @@ void R_InitColormaps(void)
+ {
+     int lump, length;
+ 
+-    // Load in the light tables, 
++    // Load in the light tables,
+     //  256 byte align tables.
+     lump = W_GetNumForName("COLORMAP");
+     length = W_LumpLength(lump) + 255;
+@@ -37699,7 +37765,7 @@ int R_FlatNumForName(char* name)
+         namet[8] = 0;
+         doom_memcpy(namet, name, 8);
+         //I_Error("Error: R_FlatNumForName: %s not found", namet);
+-        
++
+         doom_strcpy(error_buf, "Error: R_FlatNumForName: ");
+         doom_concat(error_buf, namet);
+         doom_concat(error_buf, " not found");
+@@ -37745,7 +37811,7 @@ int R_TextureNumForName(char* name)
+     {
+         //I_Error("Error: R_TextureNumForName: %s not found",
+         //        name);
+-        
++
+         doom_strcpy(error_buf, "Error: R_TextureNumForName: ");
+         doom_concat(error_buf, name);
+         doom_concat(error_buf, " not found");
+@@ -37872,7 +37938,7 @@ void R_PrecacheLevel(void)
+ // status bar height at bottom of screen
+ #define SBARHEIGHT 32
+ 
+-#define FUZZTABLE 50 
++#define FUZZTABLE 50
+ #define FUZZOFF (SCREENWIDTH)
+ 
+ 
+@@ -37911,10 +37977,10 @@ int dc_yh;
+ fixed_t dc_iscale;
+ fixed_t dc_texturemid;
+ 
+-// first pixel in a column (possibly virtual) 
++// first pixel in a column (possibly virtual)
+ byte* dc_source;
+ 
+-// just for profiling 
++// just for profiling
+ int dccount;
+ 
+ int fuzzoffset[FUZZTABLE] =
+@@ -37940,7 +38006,7 @@ byte* translationtables;
+ // will always have constant z depth.
+ // Thus a special case loop for very fast rendering can
+ // be used. It has also been used with Wolfenstein 3D.
+-// 
++//
+ void R_DrawColumn(void)
+ {
+     int count;
+@@ -37954,13 +38020,13 @@ void R_DrawColumn(void)
+     if (count < 0)
+         return;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if ((unsigned)dc_x >= SCREENWIDTH
+         || dc_yl < 0
+         || dc_yh >= SCREENHEIGHT)
+     {
+         //I_Error("Error: R_DrawColumn: %i to %i at %i", dc_yl, dc_yh, dc_x);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawColumn: ");
+         doom_concat(error_buf, doom_itoa(dc_yl, 10));
+         doom_concat(error_buf, " to ");
+@@ -37969,11 +38035,11 @@ void R_DrawColumn(void)
+         doom_concat(error_buf, doom_itoa(dc_x, 10));
+         I_Error(error_buf);
+     }
+-#endif 
++#endif
+ 
+     // Framebuffer destination address.
+     // Use ylookup LUT to avoid multiply with ScreenWidth.
+-    // Use columnofs LUT for subwindows? 
++    // Use columnofs LUT for subwindows?
+     dest = ylookup[dc_yl] + columnofs[dc_x];
+ 
+     // Determine scaling,
+@@ -38011,13 +38077,13 @@ void R_DrawColumnLow(void)
+     if (count < 0)
+         return;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if ((unsigned)dc_x >= SCREENWIDTH
+         || dc_yl < 0
+         || dc_yh >= SCREENHEIGHT)
+     {
+         //I_Error("Error: R_DrawColumn: %i to %i at %i", dc_yl, dc_yh, dc_x);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawColumn: ");
+         doom_concat(error_buf, doom_itoa(dc_yl, 10));
+         doom_concat(error_buf, " to ");
+@@ -38026,7 +38092,7 @@ void R_DrawColumnLow(void)
+         doom_concat(error_buf, doom_itoa(dc_x, 10));
+         I_Error(error_buf);
+     }
+-#endif 
++#endif
+     // Blocky mode, need to multiply by 2.
+     dc_x <<= 1;
+ 
+@@ -38067,7 +38133,7 @@ void R_DrawFuzzColumn(void)
+     fixed_t frac;
+     fixed_t fracstep;
+ 
+-    // Adjust borders. Low... 
++    // Adjust borders. Low...
+     if (!dc_yl)
+         dc_yl = 1;
+ 
+@@ -38082,13 +38148,13 @@ void R_DrawFuzzColumn(void)
+         return;
+ 
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if ((unsigned)dc_x >= SCREENWIDTH
+         || dc_yl < 0 || dc_yh >= SCREENHEIGHT)
+     {
+         //I_Error("Error: R_DrawFuzzColumn: %i to %i at %i",
+         //        dc_yl, dc_yh, dc_x);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawFuzzColumn: ");
+         doom_concat(error_buf, doom_itoa(dc_yl, 10));
+         doom_concat(error_buf, " to ");
+@@ -38148,14 +38214,14 @@ void R_DrawTranslatedColumn(void)
+     if (count < 0)
+         return;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if ((unsigned)dc_x >= SCREENWIDTH
+         || dc_yl < 0
+         || dc_yh >= SCREENHEIGHT)
+     {
+         //I_Error("Error: R_DrawColumn: %i to %i at %i",
+         //        dc_yl, dc_yh, dc_x);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawColumn: ");
+         doom_concat(error_buf, doom_itoa(dc_yl, 10));
+         doom_concat(error_buf, " to ");
+@@ -38164,7 +38230,7 @@ void R_DrawTranslatedColumn(void)
+         doom_concat(error_buf, doom_itoa(dc_x, 10));
+         I_Error(error_buf);
+     }
+-#endif 
++#endif
+ 
+     // FIXME. As above.
+     dest = ylookup[dc_yl] + columnofs[dc_x];
+@@ -38180,7 +38246,7 @@ void R_DrawTranslatedColumn(void)
+         //  to map certain colorramps to other ones,
+         //  used with PLAY sprites.
+         // Thus the "green" ramp of the player 0 sprite
+-        //  is mapped to gray, red, black/indigo. 
++        //  is mapped to gray, red, black/indigo.
+         *dest = dc_colormap[dc_translation[dc_source[frac >> FRACBITS]]];
+         dest += SCREENWIDTH;
+ 
+@@ -38224,7 +38290,7 @@ void R_InitTranslationTables(void)
+ 
+ 
+ //
+-// R_DrawSpan 
++// R_DrawSpan
+ // With DOOM style restrictions on view orientation,
+ // the floors and ceilings consist of horizontal slices
+ // or spans with constant z depth.
+@@ -38246,7 +38312,7 @@ fixed_t ds_yfrac;
+ fixed_t ds_xstep;
+ fixed_t ds_ystep;
+ 
+-// start of a 64*64 tile image 
++// start of a 64*64 tile image
+ byte* ds_source;
+ 
+ // just for profiling
+@@ -38263,7 +38329,7 @@ void R_DrawSpan(void)
+     int count;
+     int spot;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (ds_x2 < ds_x1
+         || ds_x1<0
+         || ds_x2 >= SCREENWIDTH
+@@ -38271,7 +38337,7 @@ void R_DrawSpan(void)
+     {
+         //I_Error("Error: R_DrawSpan: %i to %i at %i",
+         //        ds_x1, ds_x2, ds_y);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawSpan: ");
+         doom_concat(error_buf, doom_itoa(ds_x1, 10));
+         doom_concat(error_buf, " to ");
+@@ -38280,7 +38346,7 @@ void R_DrawSpan(void)
+         doom_concat(error_buf, doom_itoa(ds_y, 10));
+         I_Error(error_buf);
+     }
+-#endif 
++#endif
+ 
+     xfrac = ds_xfrac;
+     yfrac = ds_yfrac;
+@@ -38318,7 +38384,7 @@ void R_DrawSpanLow(void)
+     int count;
+     int spot;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (ds_x2 < ds_x1
+         || ds_x1<0
+         || ds_x2 >= SCREENWIDTH
+@@ -38326,8 +38392,8 @@ void R_DrawSpanLow(void)
+     {
+         //I_Error("Error: R_DrawSpan: %i to %i at %i",
+         //        ds_x1, ds_x2, ds_y);
+-        
+-        
++
++
+         doom_strcpy(error_buf, "Error: R_DrawSpan: ");
+         doom_concat(error_buf, doom_itoa(ds_x1, 10));
+         doom_concat(error_buf, " to ");
+@@ -38336,7 +38402,7 @@ void R_DrawSpanLow(void)
+         doom_concat(error_buf, doom_itoa(ds_y, 10));
+         I_Error(error_buf);
+     }
+-#endif 
++#endif
+ 
+     xfrac = ds_xfrac;
+     yfrac = ds_yfrac;
+@@ -38364,7 +38430,7 @@ void R_DrawSpanLow(void)
+ 
+ 
+ //
+-// R_InitBuffer 
++// R_InitBuffer
+ // Creats lookup tables that avoid
+ //  multiplies and other hazzles
+ //  for getting the framebuffer address
+@@ -38461,7 +38527,7 @@ void R_FillBackScreen(void)
+         V_DrawPatch(viewwindowx + scaledviewwidth, viewwindowy + y, 1, patch);
+ 
+ 
+-    // Draw beveled edge. 
++    // Draw beveled edge.
+     V_DrawPatch(viewwindowx - 8,
+                 viewwindowy - 8,
+                 1,
+@@ -38518,14 +38584,14 @@ void R_DrawViewBorder(void)
+     top = ((SCREENHEIGHT - SBARHEIGHT) - viewheight) / 2;
+     side = (SCREENWIDTH - scaledviewwidth) / 2;
+ 
+-    // copy top and one line of left side 
++    // copy top and one line of left side
+     R_VideoErase(0, top * SCREENWIDTH + side);
+ 
+-    // copy one line of right side and bottom 
++    // copy one line of right side and bottom
+     ofs = (viewheight + top) * SCREENWIDTH - side;
+     R_VideoErase(ofs, top * SCREENWIDTH + side);
+ 
+-    // copy sides using wraparound 
++    // copy sides using wraparound
+     ofs = top * SCREENWIDTH + SCREENWIDTH - side;
+     side <<= 1;
+ 
+@@ -38535,7 +38601,7 @@ void R_DrawViewBorder(void)
+         ofs += SCREENWIDTH;
+     }
+ 
+-    // ? 
++    // ?
+     V_MarkRect(0, 0, SCREENWIDTH, SCREENHEIGHT - SBARHEIGHT);
+ }
+ #define FIELDOFVIEW 2048 // Fineangles in the SCREENWIDTH wide window.
+@@ -38585,7 +38651,7 @@ angle_t clipangle;
+ // The viewangletox[viewangle + FINEANGLES/4] lookup
+ // maps the visible view angles to screen X coordinates,
+ // flattening the arc to a flat projection plane.
+-// There will be many angles mapped to the same X. 
++// There will be many angles mapped to the same X.
+ int viewangletox[FINEANGLES / 2];
+ 
+ // The xtoviewangleangle[] table maps a screen pixel
+@@ -38980,7 +39046,7 @@ void R_InitTextureMapping(void)
+ 
+     // Scan viewangletox[] to generate xtoviewangle[]:
+     // xtoviewangle will give the smallest view angle
+-    // that maps to x.        
++    // that maps to x.
+     for (x = 0; x <= viewwidth; x++)
+     {
+         i = 0;
+@@ -39367,7 +39433,7 @@ void R_MapPlane(int y, int x1, int x2)
+         || (unsigned)y>(unsigned)viewheight)
+     {
+         //I_Error("Error: R_MapPlane: %i, %i at %i", x1, x2, y);
+-        
++
+         doom_strcpy(error_buf, "Error: R_MapPlane: ");
+         doom_concat(error_buf, doom_itoa(x1, 10));
+         doom_concat(error_buf, ", ");
+@@ -39599,7 +39665,7 @@ void R_DrawPlanes(void)
+     {
+         //I_Error("Error: R_DrawPlanes: drawsegs overflow (%i)",
+         //        ds_p - drawsegs);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawPlanes: drawsegs overflow (");
+         doom_concat(error_buf, doom_itoa((int)(ds_p - drawsegs), 10));
+         doom_concat(error_buf, ")");
+@@ -39610,7 +39676,7 @@ void R_DrawPlanes(void)
+     {
+         //I_Error("Error: R_DrawPlanes: visplane overflow (%i)",
+         //        lastvisplane - visplanes);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawPlanes: visplane overflow (");
+         doom_concat(error_buf, doom_itoa((int)(lastvisplane - visplanes), 10));
+         doom_concat(error_buf, ")");
+@@ -39621,7 +39687,7 @@ void R_DrawPlanes(void)
+     {
+         //I_Error("Error: R_DrawPlanes: opening overflow (%i)",
+         //        lastopening - openings);
+-        
++
+         doom_strcpy(error_buf, "Error: R_DrawPlanes: opening overflow (");
+         doom_concat(error_buf, doom_itoa((int)(lastopening - openings), 10));
+         doom_concat(error_buf, ")");
+@@ -40028,7 +40094,7 @@ void R_StoreWallRange(int start, int stop)
+     if (start >= viewwidth || start > stop)
+     {
+         //I_Error("Error: Bad R_RenderWallRange: %i to %i", start, stop);
+-        
++
+         doom_strcpy(error_buf, "Error: Bad R_RenderWallRange: ");
+         doom_concat(error_buf, doom_itoa(start, 10));
+         doom_concat(error_buf, " to ");
+@@ -40549,7 +40615,7 @@ void R_InstallSpriteLump(int lump, unsigned frame, unsigned rotation, doom_boole
+ //  (4 chars exactly) to be used.
+ // Builds the sprite rotation matrixes to account
+ //  for horizontally flipped sprites.
+-// Will report an error if the lumps are inconsistant. 
++// Will report an error if the lumps are inconsistant.
+ // Only called at startup.
+ //
+ // Sprite lump names are 4 characters for the actor,
+@@ -40890,7 +40956,7 @@ void R_ProjectSprite(mobj_t* thing)
+     {
+         //I_Error("Error: R_ProjectSprite: invalid sprite number %i ",
+         //        thing->sprite);
+-        
++
+         doom_strcpy(error_buf, "Error: R_ProjectSprite: invalid sprite number ");
+         doom_concat(error_buf, doom_itoa(thing->sprite, 10));
+         doom_concat(error_buf, " ");
+@@ -40903,7 +40969,7 @@ void R_ProjectSprite(mobj_t* thing)
+     {
+         //I_Error("Error: R_ProjectSprite: invalid sprite frame %i : %i ",
+         //        thing->sprite, thing->frame);
+-        
++
+         doom_strcpy(error_buf, "Error: R_ProjectSprite: invalid sprite frame ");
+         doom_concat(error_buf, doom_itoa(thing->sprite, 10));
+         doom_concat(error_buf, " : ");
+@@ -41556,7 +41622,7 @@ void S_Start(void)
+     }
+ 
+     // HACK FOR COMMERCIAL
+-    //  if (commercial && mnum > mus_e3m9)        
++    //  if (commercial && mnum > mus_e3m9)
+     //      mnum -= mus_e3m9;
+ 
+     S_ChangeMusic(mnum, true);
+@@ -42055,7 +42121,7 @@ int S_getChannel(void* origin, sfxinfo_t* sfxinfo)
+ 
+         if (cnum == numChannels)
+         {
+-            // FUCK!  No lower priority.  Sorry, Charlie.    
++            // FUCK!  No lower priority.  Sorry, Charlie.
+             return -1;
+         }
+         else
+@@ -42289,7 +42355,7 @@ void STlib_initNum(st_number_t* n, int x, int y, patch_t** pl, int* num, doom_bo
+     n->p = pl;
+ }
+ 
+-// 
++//
+ // A fairly efficient way to draw a number
+ //  based on differences from the old number.
+ // Note: worth the trouble?
+@@ -42508,12 +42574,12 @@ void STlib_updateBinIcon(st_binicon_t* bi, doom_boolean refresh)
+ //       or into the frame buffer?
+ 
+ // AMMO number pos.
+-#define ST_AMMOWIDTH 3        
++#define ST_AMMOWIDTH 3
+ #define ST_AMMOX 44
+ #define ST_AMMOY 171
+ 
+ // HEALTH number pos.
+-#define ST_HEALTHWIDTH 3        
++#define ST_HEALTHWIDTH 3
+ #define ST_HEALTHX 90
+ #define ST_HEALTHY 171
+ 
+@@ -42527,7 +42593,7 @@ void STlib_updateBinIcon(st_binicon_t* bi, doom_boolean refresh)
+ 
+ // Frags pos.
+ #define ST_FRAGSX 138
+-#define ST_FRAGSY 171        
++#define ST_FRAGSY 171
+ #define ST_FRAGSWIDTH 2
+ 
+ // ARMOR number pos.
+@@ -42579,23 +42645,23 @@ void STlib_updateBinIcon(st_binicon_t* bi, doom_boolean refresh)
+ #define ST_MAXAMMO3Y 185
+ 
+ // pistol
+-#define ST_WEAPON0X 110 
++#define ST_WEAPON0X 110
+ #define ST_WEAPON0Y 172
+ 
+ // shotgun
+-#define ST_WEAPON1X 122 
++#define ST_WEAPON1X 122
+ #define ST_WEAPON1Y 172
+ 
+ // chain gun
+-#define ST_WEAPON2X 134 
++#define ST_WEAPON2X 134
+ #define ST_WEAPON2Y 172
+ 
+ // missile launcher
+-#define ST_WEAPON3X 110 
++#define ST_WEAPON3X 110
+ #define ST_WEAPON3Y 181
+ 
+ // plasma gun
+-#define ST_WEAPON4X 122 
++#define ST_WEAPON4X 122
+ #define ST_WEAPON4Y 181
+ 
+  // bfg
+@@ -42603,7 +42669,7 @@ void STlib_updateBinIcon(st_binicon_t* bi, doom_boolean refresh)
+ #define ST_WEAPON5Y 181
+ 
+ // WPNS title
+-#define ST_WPNSX 109 
++#define ST_WPNSX 109
+ #define ST_WPNSY 191
+ 
+  // DETH title
+@@ -42622,8 +42688,8 @@ void STlib_updateBinIcon(st_binicon_t* bi, doom_boolean refresh)
+ #define ST_OUTTEXTY 6
+ 
+ // Width, in characters again.
+-#define ST_OUTWIDTH 52 
+- // Height, in lines. 
++#define ST_OUTWIDTH 52
++ // Height, in lines.
+ #define ST_OUTHEIGHT 1
+ 
+ #define ST_MAPWIDTH (doom_strlen(mapnames[(gameepisode - 1) * 9 + (gamemap - 1)]))
+@@ -42707,7 +42773,7 @@ unsigned char cheat_ammonokey_seq[] =
+     0xb2, 0x26, 0x66, 0xa2, 0xff        // idfa
+ };
+ 
+-// Smashing Pumpkins Into Samml Piles Of Putried Debris. 
++// Smashing Pumpkins Into Samml Piles Of Putried Debris.
+ unsigned char cheat_noclip_seq[] =
+ {
+     0xb2, 0x26, 0xea, 0x2a, 0xb2,        // idspispopd
+@@ -43118,7 +43184,7 @@ void ST_updateFaceWidget(void)
+ 
+                 if (diffang < ANG45)
+                 {
+-                    // head-on    
++                    // head-on
+                     st_faceindex += ST_RAMPAGEOFFSET;
+                 }
+                 else if (i)
+@@ -43751,7 +43817,7 @@ SlopeDiv
+   unsigned        den)
+ {
+     unsigned         ans;
+-    
++
+     if (den < 512)
+         return SLOPERANGE;
+ 
+@@ -45920,8 +45986,8 @@ int usegamma;
+ 
+ 
+ //
+-// V_MarkRect 
+-// 
++// V_MarkRect
++//
+ void V_MarkRect(int x, int y, int width, int height)
+ {
+     M_AddToBox(dirtybox, x, y);
+@@ -45930,8 +45996,8 @@ void V_MarkRect(int x, int y, int width, int height)
+ 
+ 
+ //
+-// V_CopyRect 
+-// 
++// V_CopyRect
++//
+ void V_CopyRect(int srcx,
+                 int srcy,
+                 int srcscrn,
+@@ -45944,7 +46010,7 @@ void V_CopyRect(int srcx,
+     byte* src;
+     byte* dest;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (srcx<0
+         || srcx + width >SCREENWIDTH
+         || srcy<0
+@@ -45957,7 +46023,7 @@ void V_CopyRect(int srcx,
+     {
+         I_Error("Error: Bad V_CopyRect");
+     }
+-#endif 
++#endif
+     V_MarkRect(destx, desty, width, height);
+ 
+     src = screens[srcscrn] + SCREENWIDTH * srcy + srcx;
+@@ -45974,7 +46040,7 @@ void V_CopyRect(int srcx,
+ 
+ //
+ // V_DrawPatch
+-// Masks a column based masked pic to the screen. 
++// Masks a column based masked pic to the screen.
+ //
+ void V_DrawPatch(int x, int y, int scrn, patch_t* patch)
+ {
+@@ -45988,7 +46054,7 @@ void V_DrawPatch(int x, int y, int scrn, patch_t* patch)
+ 
+     y -= SHORT(patch->topoffset);
+     x -= SHORT(patch->leftoffset);
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (x<0
+         || x + SHORT(patch->width) >SCREENWIDTH
+         || y<0
+@@ -46005,7 +46071,7 @@ void V_DrawPatch(int x, int y, int scrn, patch_t* patch)
+         doom_print("V_DrawPatch: bad patch (ignored)\n");
+         return;
+     }
+-#endif 
++#endif
+ 
+     if (!scrn)
+         V_MarkRect(x, y, SHORT(patch->width), SHORT(patch->height));
+@@ -46019,7 +46085,7 @@ void V_DrawPatch(int x, int y, int scrn, patch_t* patch)
+     {
+         column = (column_t*)((byte*)patch + LONG(patch->columnofs[col]));
+ 
+-        // step through the posts in a column 
++        // step through the posts in a column
+         while (column->topdelta != 0xff)
+         {
+             source = (byte*)column + 3;
+@@ -46039,7 +46105,7 @@ void V_DrawPatch(int x, int y, int scrn, patch_t* patch)
+ 
+ 
+ //
+-// V_DrawPatchFlipped 
++// V_DrawPatchFlipped
+ // Masks a column based masked pic to the screen.
+ // Flips horizontally, e.g. to mirror face.
+ //
+@@ -46055,7 +46121,7 @@ void V_DrawPatchFlipped(int x, int y, int scrn, patch_t* patch)
+ 
+     y -= SHORT(patch->topoffset);
+     x -= SHORT(patch->leftoffset);
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (x<0
+         || x + SHORT(patch->width) >SCREENWIDTH
+         || y<0
+@@ -46070,7 +46136,7 @@ void V_DrawPatchFlipped(int x, int y, int scrn, patch_t* patch)
+         doom_print(" exceeds LFB\n");
+         I_Error("Error: Bad V_DrawPatch in V_DrawPatchFlipped");
+     }
+-#endif 
++#endif
+ 
+     if (!scrn)
+         V_MarkRect(x, y, SHORT(patch->width), SHORT(patch->height));
+@@ -46084,7 +46150,7 @@ void V_DrawPatchFlipped(int x, int y, int scrn, patch_t* patch)
+     {
+         column = (column_t*)((byte*)patch + LONG(patch->columnofs[w - 1 - col]));
+ 
+-        // step through the posts in a column 
++        // step through the posts in a column
+         while (column->topdelta != 0xff)
+         {
+             source = (byte*)column + 3;
+@@ -46115,7 +46181,7 @@ void V_DrawPatchRectDirect(int x, int y, int scrn, patch_t* patch, int src_x, in
+ 
+     y -= SHORT(patch->topoffset);
+     x -= SHORT(patch->leftoffset);
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (x<0
+         || x + SHORT(src_w) >SCREENWIDTH
+         || y<0
+@@ -46132,7 +46198,7 @@ void V_DrawPatchRectDirect(int x, int y, int scrn, patch_t* patch, int src_x, in
+         doom_print("V_DrawPatch: bad patch (ignored)\n");
+         return;
+     }
+-#endif 
++#endif
+ 
+     if (!scrn)
+         V_MarkRect(x, y, SHORT(src_w), SHORT(patch->height));
+@@ -46146,7 +46212,7 @@ void V_DrawPatchRectDirect(int x, int y, int scrn, patch_t* patch, int src_x, in
+     {
+         column = (column_t*)((byte*)patch + LONG(patch->columnofs[col + src_x]));
+ 
+-        // step through the posts in a column 
++        // step through the posts in a column
+         while (column->topdelta != 0xff)
+         {
+             source = (byte*)column + 3;
+@@ -46167,7 +46233,7 @@ void V_DrawPatchRectDirect(int x, int y, int scrn, patch_t* patch, int src_x, in
+ 
+ //
+ // V_DrawPatchDirect
+-// Draws directly to the screen on the pc. 
++// Draws directly to the screen on the pc.
+ //
+ void V_DrawPatchDirect(int x, int y, int scrn, patch_t* patch)
+ {
+@@ -46183,7 +46249,7 @@ void V_DrawBlock(int x, int y, int scrn, int width, int height, byte* src)
+ {
+     byte* dest;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (x<0
+         || x + width >SCREENWIDTH
+         || y<0
+@@ -46192,7 +46258,7 @@ void V_DrawBlock(int x, int y, int scrn, int width, int height, byte* src)
+     {
+         I_Error("Error: Bad V_DrawBlock");
+     }
+-#endif 
++#endif
+ 
+     V_MarkRect(x, y, width, height);
+ 
+@@ -46215,7 +46281,7 @@ void V_GetBlock(int x, int y, int scrn, int width, int height, byte* dest)
+ {
+     byte* src;
+ 
+-#ifdef RANGECHECK 
++#ifdef RANGECHECK
+     if (x<0
+         || x + width >SCREENWIDTH
+         || y<0
+@@ -46224,7 +46290,7 @@ void V_GetBlock(int x, int y, int scrn, int width, int height, byte* dest)
+     {
+         I_Error("Error: Bad V_DrawBlock");
+     }
+-#endif 
++#endif
+ 
+     src = screens[scrn] + y * SCREENWIDTH + x;
+ 
+@@ -46239,7 +46305,7 @@ void V_GetBlock(int x, int y, int scrn, int width, int height, byte* dest)
+ 
+ //
+ // V_Init
+-// 
++//
+ void V_Init(void)
+ {
+     int i;
+@@ -46388,7 +46454,7 @@ void W_AddFile(char* filename)
+                 I_Error(error_buf);
+             }
+ 
+-            // ???modifiedgame = true;                
++            // ???modifiedgame = true;
+         }
+         header.numlumps = LONG(header.numlumps);
+         header.infotableofs = LONG(header.infotableofs);
+@@ -46849,8 +46915,8 @@ void W_Profile(void)
+ #define SP_KILLS                0
+ #define SP_ITEMS                2
+ #define SP_SECRET                4
+-#define SP_FRAGS                6 
+-#define SP_TIME                        8 
++#define SP_FRAGS                6
++#define SP_TIME                        8
+ #define SP_PAR                        ST_TIME
+ 
+ #define SP_PAUSE                1
+@@ -47158,7 +47224,7 @@ void WI_drawLF(void)
+ {
+     int y = WI_TITLEY;
+ 
+-    // draw <LevelName> 
++    // draw <LevelName>
+     V_DrawPatch((SCREENWIDTH - SHORT(lnames[wbs->last]->width)) / 2,
+                 y, FB, lnames[wbs->last]);
+ 
+@@ -48349,7 +48415,7 @@ void WI_loadData(void)
+     // "secret"
+     sp_secret = W_CacheLumpName("WISCRT2", PU_STATIC);
+ 
+-    // Yuck. 
++    // Yuck.
+     if (french)
+     {
+         // "items"
+@@ -48780,7 +48846,7 @@ void* Z_Malloc(int size, int tag, void* user)
+         if (tag >= PU_PURGELEVEL)
+             I_Error("Error: Z_Malloc: an owner is required for purgable blocks");
+ 
+-        // mark as in use, but unowned        
++        // mark as in use, but unowned
+         base->user = (void*)2;
+     }
+     base->tag = tag;
+-- 
+2.44.0
+
